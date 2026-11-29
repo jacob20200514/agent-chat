@@ -82,15 +82,19 @@ class Endpoint(unittest.TestCase):
                 held = full['text']
                 for step in range(server.OUTPUT_VERSIONS + 2):  # each poll answered against the copy the page holds
                     screen['text'] += f'\n⏺ 第 {step} 段回复'
-                    reply, size = get('?since=' + full['version'])
+                    reply, size = get('?have=' + full['version'])
                     self.assertNotIn('text', reply)
                     self.assertLess(size, 500)
                     held, full = applied(held, reply['patch']), reply
                     self.assertEqual(held, screen['text'])
 
-                unchanged, _ = get('?since=' + full['version'])
-                self.assertEqual(set(unchanged) - {'session'}, {'version'})
-                self.assertEqual(get('?since=0123456789abcdef')[0]['text'], screen['text'])  # a copy no longer kept
+                for ask in ('have', 'since'):
+                    unchanged, _ = get(f'?{ask}=' + full['version'])
+                    self.assertEqual(set(unchanged) - {'session'}, {'version'})
+                self.assertEqual(get('?have=0123456789abcdef')[0]['text'], screen['text'])  # a copy no longer kept
+                # A page still running the script from before patches asks with since= and reads only full text.
+                screen['text'] += '\n⏺ 给旧页面的回复'
+                self.assertEqual(get('?since=' + full['version'])[0]['text'], screen['text'])
                 short = 'only\nthree\nlines'
                 screen['text'] = short
                 self.assertEqual(get('?first=1')[0], {**get()[0], 'text': short})  # short enough to send whole

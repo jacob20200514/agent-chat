@@ -1294,13 +1294,14 @@ def output_patch(old, new):
     return {'drop': drop, 'keep': keep, 'tail': b[keep:]}
 
 
-def output_reply(name, text, since, first):
-    """The page's text for a poll: all of it, what changed since the copy it holds, or the end first."""
+def output_reply(name, text, since, first, patch):
+    """The page's text for a poll: all of it, what changed since the copy it holds, or the end first.
+    `patch` is false for a page still running the script from before patches, which reads only full text."""
     version = hashlib.sha1(text.encode()).hexdigest()[:16]
     lines = text.split('\n')
     if first and not since and len(lines) > FIRST_LINES:
         return {'text': '\n'.join(lines[-FIRST_LINES:]), 'partial': True}
-    old = kept_output(name, since) if since and since != version else None
+    old = kept_output(name, since) if patch and since and since != version else None
     keep_output(name, version, text)
     if since == version:
         return {'version': version}
@@ -1433,8 +1434,10 @@ class Handler(BaseHTTPRequestHandler):
                 if session.get('agent') and session['state'] != 'exited':
                     cleaned = drop_composer(cleaned, session['agent'])
                 # The phone polls every second; when the screen is unchanged only the small session header is sent.
+                # The page asks with have=<version>; a page loaded before patches existed asks with since=.
                 query = parse_qs(self.path.partition('?')[2])
-                output = output_reply(session['name'], cleaned, query.get('since', [''])[0], 'first' in query)
+                have = query.get('have', [''])[0]
+                output = output_reply(session['name'], cleaned, have or query.get('since', [''])[0], 'first' in query, bool(have))
                 return self.reply(200, {'session': session, **output, **self.badge_state()})
         except KeyError:
             return self.reply(404, {'error': '会话不存在或已关闭'})

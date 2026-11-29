@@ -41,7 +41,7 @@ window.fetch = async (url, options) => {
     ];
     return response({windows, reset_count: codex ? resetCount : null, account_label: 'ab***@example.com'});
   }
-  const [, name, action, since, first] = url.match(/^\/api\/sessions\/([ABPCD])\/(\w+)(?:\?(?:since=(.*)|(first)=1))?$/);
+  const [, name, action, since, first] = url.match(/^\/api\/sessions\/([ABPCD])\/(\w+)(?:\?(?:have=(.*)|(first)=1))?$/);
   const active = document.querySelector('#chat.on') && title() === rows[name].nickname;
   const call = {name, action, since, first: !!first, active, body: options.body && JSON.parse(options.body)};
   calls.push(call);

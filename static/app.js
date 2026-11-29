@@ -337,7 +337,7 @@ function setStatus(text, error = false) { $('status').textContent = text || ''; 
 // for this visit (never in storage), so reopening it shows that at once.
 const outputs = new Map();
 function outputPath(name, version, first) {
-  return '/api/sessions/' + encodeURIComponent(name) + '/output' + (version ? '?since=' + version : first ? '?first=1' : '');
+  return '/api/sessions/' + encodeURIComponent(name) + '/output' + (version ? '?have=' + version : first ? '?first=1' : '');
 }
 function patched(text, {drop, keep, tail}) { return text.split('\n').slice(drop, drop + keep).concat(tail).join('\n'); }
 async function pollChat() {
