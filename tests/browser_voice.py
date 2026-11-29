@@ -141,10 +141,11 @@ window.addEventListener('load', async () => {
     uploads[3].reply({text:'切换会话后仍发送'});
     await sleep(60);
     check(sends.length === 4 && sends[3].background && sends[3].name === 'A' && sends[3].text === '切换会话后仍发送', 'background upload went to the wrong chat or sent twice');
-    check(!status() && q('input').value === 'B 的草稿' && hold.hidden && !q('send').disabled, 'background send changed the active composer');
+    // The voice/text choice is kept across sessions (README, ec71864): B opens in voice mode, ready to record.
+    check(!status() && q('input').value === 'B 的草稿' && !hold.hidden && !hold.disabled, 'background send changed the active composer');
     open('A');
-    check(status().includes('已发送') && q('input').value === '原草稿，还在编辑' && hold.hidden, 'returning to original chat lost voice result or draft');
-    q('mic').click(); press(); await wait(recording, 'background recording did not start');
+    check(status().includes('已发送') && q('input').value === '原草稿，还在编辑' && !hold.hidden, 'returning to original chat lost voice result or draft');
+    press(); await wait(recording, 'background recording did not start');
     release(); await wait(() => uploads.length === 5, 'no upload before backgrounding');
     visibility(true); window.dispatchEvent(new Event('pagehide'));
     voiceMenu = true;
@@ -160,7 +161,7 @@ window.addEventListener('load', async () => {
     await sleep(30);
     check(uploads.length === 5 && !recording(), 'leaving before release sent a recording');
     open('A');
-    q('send').click(); await wait(() => sends.length === 7 && !q('input').value && !q('send').disabled, 'manual send failed');
+    q('mic').click(); q('send').click(); await wait(() => sends.length === 7 && !q('input').value && !q('send').disabled, 'manual send failed');
     check(sends[6].name === 'A' && sends[6].text === '原草稿，还在编辑' && !sends[6].voice_session, 'incorrect manual send');
     open('B'); check(q('input').value === 'B 的草稿', 'draft entered the wrong chat');
     open('Shell'); check(q('mic').hidden && !q('send').disabled, 'Shell unexpectedly got a microphone or lost send');
