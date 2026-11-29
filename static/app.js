@@ -42,7 +42,7 @@ function show(view) {
   }
   if (view !== 'chat') {
     leaveComposer();
-    if (view === 'login') { drafts.clear(); voiceJobs.clear(); leaveBadges(); }
+    if (view === 'login') { drafts.clear(); outputs.clear(); voiceJobs.clear(); leaveBadges(); }
     state.current = null; state.visit++;
   }
   state.view = view;
@@ -230,9 +230,12 @@ function openCard(card) {
   leaveComposer();
   state.current = session; state.visit++;
   input.value = drafts.get(sessionKey(session)) || '';
-  state.text = null; state.version = null; state.stick = true; state.failures = 0;
+  const seen = outputs.get(sessionKey(session));
+  state.text = seen?.text ?? null; state.version = seen?.version ?? null; state.stick = true; state.failures = 0;
   clearAttached();
   $('log').innerHTML = ''; setStatus(''); renderHeader(); show('chat');
+  // What this session showed last time is on screen at once; the poll that just started brings what changed.
+  if (seen) renderLog(seen.text);
   if (!input.hidden) resizeInput();
   for (const el of $('list').querySelectorAll('.card')) el.classList.toggle('current', el === card);
 }
@@ -328,20 +331,28 @@ $('log').addEventListener('click', async (event) => {
   button.textContent = '已复制'; setTimeout(() => { button.textContent = '复制'; }, 1200);
 });
 function setStatus(text, error = false) { $('status').textContent = text || ''; $('status').classList.toggle('error', error); }
-function outputPath(name, version) {
-  return '/api/sessions/' + encodeURIComponent(name) + '/output' + (version ? '?since=' + version : '');
+// Away from home the Mac is reached over a slow link, so the server sends as little as it can (server.py
+// output_reply): with nothing on the page yet, the end of the pane first and the full scrollback on the next
+// poll; afterwards only what changed since the copy the page holds. Each session's last copy stays in memory
+// for this visit (never in storage), so reopening it shows that at once.
+const outputs = new Map();
+function outputPath(name, version, first) {
+  return '/api/sessions/' + encodeURIComponent(name) + '/output' + (version ? '?since=' + version : first ? '?first=1' : '');
 }
+function patched(text, {drop, keep, tail}) { return text.split('\n').slice(drop, drop + keep).concat(tail).join('\n'); }
 async function pollChat() {
   if (state.view !== 'chat' || !state.current || document.hidden) return;
   const name = state.current.name, epoch = state.pollEpoch;
   const isCurrent = () => epoch === state.pollEpoch && state.view === 'chat' && state.current?.name === name && !document.hidden;
   let delay = 1000;
   try {
-    const data = await api(outputPath(name, state.version), undefined, isCurrent);
+    const data = await api(outputPath(name, state.version, state.text === null), undefined, isCurrent);
     if (!isCurrent()) return;
     state.current = data.session; renderHeader();
-    const textChanged = data.text !== undefined && data.text !== state.text;
-    if (textChanged) { state.text = data.text; renderLog(data.text); }
+    const text = data.patch ? patched(state.text, data.patch) : data.text;
+    if (text !== undefined && text !== state.text) { state.text = text; renderLog(text); }
+    if (data.version) outputs.set(sessionKey(data.session), { version: data.version, text: state.text });
+    else if (data.partial) delay = 0;
     const badgeChanged = updateBadge(data.badge);
     readBadge(data.session);
     if ((recordReply(data.session, true) || badgeChanged) && listVisible()) renderCards();

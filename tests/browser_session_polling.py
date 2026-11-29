@@ -15,6 +15,7 @@ const rows = Object.fromEntries(['A', 'B'].map((name) => [name, {
   created: 1, state: 'idle', dead: false, reply: {scope: name, id: 'old', at: Date.now() - 60000},
 }]));
 const output = {A: ['a1', 'A 的旧回复'], B: ['b1', 'B 的旧回复']};
+const partials = {}, patches = {};  // the end of a pane sent first; changes against a copy the page holds
 rows.B.preview = 'B 的消息预览';
 const calls = [], usageReads = [];
 let hold, hidden = false, resetCount = 3;
@@ -40,11 +41,11 @@ window.fetch = async (url, options) => {
     ];
     return response({windows, reset_count: codex ? resetCount : null, account_label: 'ab***@example.com'});
   }
-  const [, name, action, since] = url.match(/^\/api\/sessions\/([ABPC])\/(\w+)(?:\?since=(.*))?$/);
+  const [, name, action, since, first] = url.match(/^\/api\/sessions\/([ABPCD])\/(\w+)(?:\?(?:since=(.*)|(first)=1))?$/);
   const active = document.querySelector('#chat.on') && title() === rows[name].nickname;
-  const call = {name, action, since, active, body: options.body && JSON.parse(options.body)};
+  const call = {name, action, since, first: !!first, active, body: options.body && JSON.parse(options.body)};
   calls.push(call);
-  if (hold && active && hold.name === name && hold.action === action) {
+  if (hold && active && hold.name === name && hold.action === action && (!hold.when || hold.when(call))) {
     const pending = hold; hold = null;
     pending.call = call;
     return new Promise((resolve) => { pending.release = (data, status) => resolve(response(data, status)); });
@@ -59,9 +60,12 @@ window.fetch = async (url, options) => {
   }
   if (action !== 'output') throw Error('unexpected request ' + url);
   const [version, text] = output[name]; call.version = version;
+  if (first && partials[name]) return response({session: {...rows[name]}, text: partials[name], partial: true});
+  const patch = patches[name]?.[since];
+  if (patch && patch[0] === version) return response({session: {...rows[name]}, version, patch: patch[1]});
   return response({session: {...rows[name]}, version, ...(since === version ? {} : {text})});
 };
-function defer(name, action = 'output') { hold = {name, action}; return hold; }
+function defer(name, action = 'output', when = null) { hold = {name, action, when}; return hold; }
 function check(value, label) { if (!value) throw new Error(label); }
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function until(condition, label) {
@@ -323,6 +327,34 @@ async function run() {
   const bubbles = [...document.querySelectorAll('#log .block.user')].map((b) => b.dataset.text);
   check(JSON.stringify(bubbles) === JSON.stringify(['1. 第一项\n2. 第二项\n   缩进的补充说明', '看这个：\ncode line\n    indented code\n只回复收到']),
     'user bubbles are split wrongly: ' + JSON.stringify(bubbles));
+
+  // Over a slow link a chat opens with the end of its pane, then the full scrollback; afterwards polls bring
+  // only what changed, and reopening the chat shows its last copy before any answer arrives.
+  if (!document.body.classList.contains('wide')) document.querySelector('#back').click();
+  rows.D = {name: 'D', nickname: '长会话', agent: 'claude', agent_label: 'Claude', created: 4, state: 'busy'};
+  output.D = ['d1', '旧的开头\n中间\n结尾'];
+  partials.D = '结尾';
+  await until(() => card('D'), 'D was not listed');
+  const logText = () => [...document.querySelectorAll('#log .block')].map((b) => b.dataset.text).join('\n');
+  pending = defer('D', 'output', (call) => !call.first);
+  open('D');
+  await until(() => pending.release, 'the full scrollback was not asked for after the end of the pane');
+  check(activeCalls('D')[0].first && logText() === '结尾', 'D did not open with the end of its pane: ' + logText());
+  check(pending.call.since === undefined && !pending.call.first, 'the follow-up was not a full request');
+  pending.release({session: rows.D, version: 'd1', text: output.D[1]});
+  await until(() => logText() === output.D[1], 'the full scrollback did not replace the end of the pane');
+  patches.D = {d1: ['d2', {drop: 1, keep: 2, tail: ['新的结尾']}]};
+  output.D = ['d2', '中间\n结尾\n新的结尾'];
+  await until(() => logText() === output.D[1], 'a patch was not applied to the copy on the page: ' + logText());
+  if (!document.body.classList.contains('wide')) document.querySelector('#back').click();
+  patches.D.d2 = ['d3', {drop: 0, keep: 3, tail: ['再一行']}];
+  output.D = ['d3', '中间\n结尾\n新的结尾\n再一行'];
+  pending = defer('D');
+  open('D');
+  await until(() => pending.release, 'reopening D did not poll');
+  check(pending.call.since === 'd2' && logText() === '中间\n结尾\n新的结尾', 'reopened D did not show its last copy at once');
+  pending.release({session: rows.D, version: 'd3', patch: patches.D.d2[1]});
+  await until(() => logText() === output.D[1], 'the reopened chat did not apply its patch');
 }
 function checkTextSize(offset, chat = false) {
   const sizes = {'#home h1': 17, '.card b': 16, '.card .muted': 13, '.card .preview': 13, '.card .tag': 12};

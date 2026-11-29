@@ -8,6 +8,7 @@ input goes in with paste-buffer / send-keys. Text sent to a session at a shell p
 shell, so the page is a remote terminal for whoever holds the password. Model pickers query the
 configured agent CLI's model catalog.
 """
+import gzip
 import hashlib
 import hmac
 import ipaddress
@@ -1231,6 +1232,81 @@ def deliver_message(name, body, session=None):
     return 200, {}
 
 
+# ---- chat page output -----------------------------------------------------------------------------
+# Away from home the phone reaches this Mac over Tailscale, often through a slow relay, and the scrollback the
+# chat page shows is 100–200 KB, while ssh into the same tmux moves one screen. So a chat with nothing on the
+# page yet gets the end of the pane first, a poll gets only what changed since the copy the page holds, and
+# responses are gzipped (Tailscale Serve passes them through as they are) (2026-11-29).
+FIRST_LINES = 150
+OUTPUT_VERSIONS = 4    # per session: the copies the pages polling it hold
+OUTPUT_SESSIONS = 16
+recent_output = {}     # name -> {version: text}; least recently polled session first
+
+
+def keep_output(name, version, text):
+    with state_lock:
+        versions = recent_output.pop(name, {})
+        versions.pop(version, None)
+        versions[version] = text
+        while len(versions) > OUTPUT_VERSIONS:
+            del versions[next(iter(versions))]
+        recent_output[name] = versions
+        while len(recent_output) > OUTPUT_SESSIONS:
+            del recent_output[next(iter(recent_output))]
+
+
+def kept_output(name, version):
+    with state_lock:
+        return recent_output.get(name, {}).get(version)
+
+
+def common_run(a, start, b):
+    """How many lines from a[start] on equal the start of b; galloping, so a short match costs little."""
+    limit = min(len(a) - start, len(b))
+    matched, size = 0, 1
+    while size <= limit and a[start:start + size] == b[:size]:
+        matched, size = size, size * 2
+    missed = min(size, limit + 1)
+    while missed - matched > 1:
+        mid = (matched + missed) // 2
+        if a[start:start + mid] == b[:mid]:
+            matched = mid
+        else:
+            missed = mid
+    return matched
+
+
+def output_patch(old, new):
+    """`new` as a run of `old`'s lines plus the lines after it: old[drop:drop + keep] + tail == new, in lines.
+    The pane changes at its end; once the history is longer than HISTORY_LINES, lines also leave the top."""
+    a, b = old.split('\n'), new.split('\n')
+    drop = keep = 0
+    start = 0
+    while True:
+        try:  # a run starting at or after len(a) - keep cannot be longer than the one found
+            start = a.index(b[0], start, len(a) - keep)
+        except ValueError:
+            break
+        run = common_run(a, start, b)
+        if run > keep:
+            drop, keep = start, run
+        start += 1
+    return {'drop': drop, 'keep': keep, 'tail': b[keep:]}
+
+
+def output_reply(name, text, since, first):
+    """The page's text for a poll: all of it, what changed since the copy it holds, or the end first."""
+    version = hashlib.sha1(text.encode()).hexdigest()[:16]
+    lines = text.split('\n')
+    if first and not since and len(lines) > FIRST_LINES:
+        return {'text': '\n'.join(lines[-FIRST_LINES:]), 'partial': True}
+    old = kept_output(name, since) if since and since != version else None
+    keep_output(name, version, text)
+    if since == version:
+        return {'version': version}
+    return {'version': version, **({'patch': output_patch(old, text)} if old is not None else {'text': text})}
+
+
 # ---- http -----------------------------------------------------------------------------------------
 
 class Handler(BaseHTTPRequestHandler):
@@ -1244,6 +1320,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def reply(self, code, body=None, content_type='application/json', headers=()):
         data = body if isinstance(body, bytes) else json.dumps(body if body is not None else {}, ensure_ascii=False).encode()
+        if len(data) > 1024 and 'gzip' in self.headers.get('Accept-Encoding', ''):
+            data = gzip.compress(data, 6)
+            headers = (*headers, ('Content-Encoding', 'gzip'), ('Vary', 'Accept-Encoding'))
         self.send_response(code)
         self.send_header('Content-Type', content_type + ('; charset=utf-8' if 'json' in content_type or 'text' in content_type or 'javascript' in content_type else ''))
         self.send_header('Content-Length', str(len(data)))
@@ -1354,11 +1433,9 @@ class Handler(BaseHTTPRequestHandler):
                 if session.get('agent') and session['state'] != 'exited':
                     cleaned = drop_composer(cleaned, session['agent'])
                 # The phone polls every second; when the screen is unchanged only the small session header is sent.
-                version = hashlib.sha1(cleaned.encode()).hexdigest()[:16]
-                reply = {'session': session, 'version': version, **self.badge_state()}
-                if self.path.partition('since=')[2].split('&')[0] != version:
-                    reply['text'] = cleaned
-                return self.reply(200, reply)
+                query = parse_qs(self.path.partition('?')[2])
+                output = output_reply(session['name'], cleaned, query.get('since', [''])[0], 'first' in query)
+                return self.reply(200, {'session': session, **output, **self.badge_state()})
         except KeyError:
             return self.reply(404, {'error': '会话不存在或已关闭'})
         except Exception as exc:
