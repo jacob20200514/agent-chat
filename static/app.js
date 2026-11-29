@@ -230,10 +230,10 @@ function openCard(card) {
   leaveComposer();
   state.current = session; state.visit++;
   input.value = drafts.get(sessionKey(session)) || '';
-  input.dispatchEvent(new Event('input'));
   state.text = null; state.version = null; state.stick = true; state.failures = 0;
   clearAttached();
   $('log').innerHTML = ''; setStatus(''); renderHeader(); show('chat');
+  if (!input.hidden) resizeInput();
   for (const el of $('list').querySelectorAll('.card')) el.classList.toggle('current', el === card);
 }
 $('list').addEventListener('click', (event) => { const card = event.target.closest('.card'); if (card) openCard(card); });
@@ -389,20 +389,26 @@ async function act(action, body, working, visit = state.visit) {
 }
 const newMessageId = () => Date.now().toString(36) + Math.random().toString(36).slice(2);
 const input = $('input'), drafts = new Map();
-input.addEventListener('input', () => { input.style.height = 'auto'; input.style.height = Math.min(input.scrollHeight, innerHeight * 0.4) + 'px'; });
+function resizeInput() {
+  input.style.height = 'auto';
+  input.style.height = Math.min(input.scrollHeight, innerHeight * 0.4) + 'px';
+}
+input.addEventListener('input', resizeInput);
 function leaveComposer() {
   if (state.current) {
     const key = sessionKey(state.current);
     if (input.value) drafts.set(key, input.value);
     else drafts.delete(key);
   }
-  voiceMode = false;
   leaveVoicePage();
 }
 
 const VOICE_SECONDS = 120, VOICE_BYTES = 8 * 1024 * 1024;
 const mic = $('mic'), holdToTalk = $('voice-hold');
-let voice = null, voiceMode = false; // An unconfirmed press belongs to the open composer.
+// Availability changes what is shown, not the user's saved choice.
+let voicePreferred = false, voiceMode = false;
+try { voicePreferred = localStorage.getItem('agentChatInputMode') === 'voice'; } catch (_) {}
+let voice = null;                 // An unconfirmed press belongs to the open composer.
 const voiceJobs = new Map();       // Released recordings and their results belong to the original session.
 const voiceKey = (session) => session?.agent ? sessionKey(session) + ':' + session.agent : undefined;
 const currentVoice = () => voice || voiceJobs.get(voiceKey(state.current));
@@ -423,7 +429,8 @@ function renderVoice() {
   const session = state.current;
   const usable = !!session?.agent && !session.dead && session.state !== 'exited';
   const available = usable && state.transcriptionSupported && !!recordType();
-  if (!available) voiceMode = false;
+  const wasVoiceMode = voiceMode;
+  voiceMode = available && voicePreferred;
   if (voice && (!available || voice.key !== voiceKey(session))) discardPress();
   const job = currentVoice(), phase = job?.phase, status = $('voice-status');
   const text = job?.status || '';
@@ -438,6 +445,7 @@ function renderVoice() {
   const send = $('send');
   input.hidden = send.hidden = voiceMode;
   holdToTalk.hidden = !voiceMode;
+  if (wasVoiceMode && !voiceMode) resizeInput();
   const held = phase === 'recording' || phase === 'limit';
   holdToTalk.classList.toggle('listening', held);
   holdToTalk.classList.toggle('discard', !!job?.discard);
@@ -534,12 +542,13 @@ function uploadVoice(job) {
 }
 mic.addEventListener('click', () => {
   if (mic.hidden || sending || !state.current) return;
-  voiceMode = !voiceMode;
-  if (voiceMode) input.blur();
+  voicePreferred = !voiceMode;
+  try { localStorage.setItem('agentChatInputMode', voicePreferred ? 'voice' : 'text'); } catch (_) {}
+  if (voicePreferred) input.blur();
   else if (voice) finishVoice(voice, '已取消录音。');
   if (currentVoice()?.phase === 'done') voiceJobs.delete(voiceKey(state.current));
   renderVoice();
-  if (!voiceMode) { input.dispatchEvent(new Event('input')); input.focus(); }
+  if (!voiceMode) input.focus();
 });
 async function startPress(trigger) {
   const type = recordType();
