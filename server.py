@@ -30,6 +30,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote
 
 import model_catalogs
+import push_badge
 import reply_status
 import voice_transcription
 
@@ -87,6 +88,7 @@ session_locks = {}
 seen_messages = {}
 login_failures = {'count': 0, 'until': 0.0}
 voice_lock = threading.Lock()
+badges = None
 
 
 def load(name, default):
@@ -636,6 +638,27 @@ def session_snapshot(session, raw):
     if session['agent'] == 'pi' and session['state'] != 'exited':
         update_pi_turn(session)
     return text
+
+
+def completed_replies():
+    """The background watcher uses the same completion records as the UI, without capturing scrollback."""
+    replies = {}
+    for session in list_sessions():
+        agent = session['agent']
+        if not agent or session['state'] == 'exited':
+            continue
+        key = push_badge.session_key(session)
+        if agent == 'pi':
+            update_pi_turn(session)
+            if session.get('reply'):
+                try:
+                    session['state'] = 'busy' if busy(screen(session['name']), agent) else 'idle'
+                except (RuntimeError, subprocess.SubprocessError):
+                    pass  # The pane can change or exit while we are reading it.
+        else:
+            session['reply'], _ = reply_status.native_status(agent, session['_agent_process'], Path.home())
+        replies[key] = push_badge.reply_ref(session)
+    return replies
 
 
 def choice_menu(text):
@@ -1262,12 +1285,19 @@ class Handler(BaseHTTPRequestHandler):
         host = self.headers.get('Host', '')
         return self.headers.get('X-Agent-Chat') == '1' and (not origin or origin.split('://', 1)[-1] == host)
 
+    def login_id(self):
+        return hashlib.sha256((self.token() or '').encode()).hexdigest()
+
+    def badge_state(self):
+        return {'badge': badges.status(self.login_id())} if badges and not self.direct() else {}
+
     def do_GET(self):
         if self.refused():
             return
         path = self.path.split('?')[0]
         static = {'/': ('index.html', 'text/html'), '/app.js': ('app.js', 'application/javascript'), '/manifest.json': ('manifest.json', 'application/json'),
-                  '/icon.svg': ('icon.svg', 'image/svg+xml'), '/apple-touch-icon.png': ('apple-touch-icon.png', 'image/png')}
+                  '/icon.svg': ('icon.svg', 'image/svg+xml'), '/apple-touch-icon.png': ('apple-touch-icon.png', 'image/png'),
+                  '/push-worker.js': ('push-worker.js', 'application/javascript')}
         if path in static:
             name, kind = static[path]
             return self.reply(200, (ROOT / 'static' / name).read_bytes(), kind)
@@ -1278,6 +1308,8 @@ class Handler(BaseHTTPRequestHandler):
         if not login_valid(self.token()):
             return self.reply(401, {'error': '请先登录'})
         try:
+            if path == '/api/push':
+                return self.reply(200, {'key': badges.key, **self.badge_state()} if badges and not self.direct() else {})
             if path == '/api/sessions':
                 rows = list_sessions()
                 for row in rows:
@@ -1295,7 +1327,8 @@ class Handler(BaseHTTPRequestHandler):
                         row['preview'], row['preview_at'] = reply['excerpt'], reply['at']
                 return self.reply(200, {'sessions': rows, 'agents': {k: v['label'] for k, v in AGENTS.items()},
                                         'options': models(), 'usage_supported': True,
-                                        'transcription_supported': voice_transcription.configuration(DATA) is not None})
+                                        'transcription_supported': voice_transcription.configuration(DATA) is not None,
+                                        **self.badge_state()})
             match = re.fullmatch(r'/api/usage/(codex|claude)', path)
             if match:
                 agent = match.group(1)
@@ -1322,7 +1355,7 @@ class Handler(BaseHTTPRequestHandler):
                     cleaned = drop_composer(cleaned, session['agent'])
                 # The phone polls every second; when the screen is unchanged only the small session header is sent.
                 version = hashlib.sha1(cleaned.encode()).hexdigest()[:16]
-                reply = {'session': session, 'version': version}
+                reply = {'session': session, 'version': version, **self.badge_state()}
                 if self.path.partition('since=')[2].split('&')[0] != version:
                     reply['text'] = cleaned
                 return self.reply(200, reply)
@@ -1361,7 +1394,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(401, {'error': '请先登录'})
             if path == '/api/logout':
                 drop_login(self.token())
-                return self.reply(200, {}, headers=[('Set-Cookie', COOKIE + '=; Max-Age=0' + self.cookie_flags())])
+                badge = badges.disable(self.login_id()) if badges else None
+                return self.reply(200, {'badge': badge} if badge else {},
+                                  headers=[('Set-Cookie', COOKIE + '=; Max-Age=0' + self.cookie_flags())])
+            if path == '/api/push':
+                return self.push(body)
             if path == '/api/sessions':
                 return self.reply(200, {'name': create_session(body.get('agent'), body.get('nickname'))})
             match = re.fullmatch(r'/api/sessions/([^/]+)/(send|key|model|effort|new|kill|rename)', path)
@@ -1417,6 +1454,29 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(400, {'error': '请求无效'})
         except Exception as exc:
             return self.reply(500, {'error': str(exc)[:300]})
+
+    def push(self, body):
+        if not badges or self.direct():
+            return self.reply(503, {'error': '主屏幕角标未启用，或当前未使用 HTTPS。'})
+        if not isinstance(body, dict):
+            raise ValueError
+        login = self.login_id()
+        try:
+            if body.get('action') == 'enable':
+                result = badges.enable(login, body.get('subscription'))
+            elif body.get('action') == 'disable':
+                result = badges.disable(login)
+            elif body.get('action') == 'read':
+                result = badges.read(login, body)
+            else:
+                raise ValueError
+        except PermissionError:
+            return self.reply(401, {'error': '请先登录'})
+        except OverflowError:
+            return self.reply(409, {'error': '角标设备数已达上限，请在不用的设备上关闭角标。'})
+        except (OSError, subprocess.SubprocessError):
+            return self.reply(503, {'error': 'Mac 上的角标服务暂不可用，请稍后再试。'})
+        return self.reply(200, {'badge': result})
 
     def login(self, body):
         now = time.time()
@@ -1530,6 +1590,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    global badges
     if len(sys.argv) > 1 and sys.argv[1] == 'set-password':
         import getpass
         if not sys.stdin.isatty():
@@ -1548,6 +1609,14 @@ def main():
         return
     server = ThreadingHTTPServer(('0.0.0.0' if TAILNET else HOST, PORT), Handler)
     server.daemon_threads = True
+    try:
+        configured = push_badge.Badges(load, save, lambda: load('auth.json', {}).get('logins', {}), push_badge.Transport(DATA))
+        if configured.key:
+            badges = configured
+            threading.Thread(target=badges.watch, args=(completed_replies,), daemon=True).start()
+            print('Agent Chat Web Push ready (opt-in)', flush=True)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print('Agent Chat Web Push unavailable: ' + type(exc).__name__, flush=True)
     print('agent-chat listening on http://%s:%d%s' % (HOST, PORT, ' and this Mac\'s Tailscale address' if TAILNET else ''), flush=True)
     server.serve_forever()
 

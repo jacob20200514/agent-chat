@@ -44,6 +44,9 @@ header small { display:block; font-size:12px; color:var(--muted); font-weight:40
 .home-actions button { padding-inline:8px; white-space:nowrap; }
 .home-actions [data-font-step] { min-width:36px; }
 #home .muted, #empty { font-size:calc(13px + var(--reading-offset)); }
+#badge-controls:has(button:not([hidden])) { display:flex; gap:8px; align-items:center; padding:8px 12px 0; }
+#badge-toggle { flex:none; min-height:32px; padding:4px 8px; font-size:13px; }
+#badge-status { margin:0; }
 #list { flex:1; overflow:auto; overscroll-behavior:contain; padding:12px; display:grid; gap:10px; align-content:start; font-size:calc(16px + var(--reading-offset)); }
 .card { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:12px 14px; display:flex; align-items:center; gap:10px; }
 .card .main { flex:1; min-width:0; }
@@ -131,6 +134,8 @@ body.wide #empty.on { display:flex; margin-left:300px; height:100dvh; align-item
     <button type="button" data-font-step="-1" aria-label="字体变小">−</button><button type="button" data-font-step="1" aria-label="字体变大">+</button>
     <button id="theme-toggle" type="button"></button><button id="create-open" class="primary">新建</button><button id="logout">退出</button>
   </div></header>
+  <div id="badge-controls"><button id="badge-toggle" type="button" hidden>开启角标</button>
+  <p id="badge-status" class="muted" role="status"></p></div>
   <div id="list"></div>
   <p id="home-status" class="muted pad" style="margin:0"></p>
 </section>

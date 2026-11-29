@@ -1,5 +1,5 @@
 #!/bin/bash
-# agentchat install [--https-only]|url|start|stop|restart|status|passwd|logs
+# agentchat install [--https-only]|enable-push|url|start|stop|restart|status|passwd|logs
 set -euo pipefail
 LABEL=com.openclaw.agent-chat
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
@@ -93,8 +93,18 @@ EOF
   echo "请装好后马上去设：设好之前，能打开这个地址的人都可以抢先设置。"
 }
 
+enable_push() {
+  local python
+  python="$(service_python)" || { echo "请先运行 agentchat install"; exit 1; }
+  "$python" -m venv "$DATA/web-push-venv"
+  "$DATA/web-push-venv/bin/python" -m pip install 'pywebpush==2.3.0' 'keyring==25.7.0'
+  launchctl kickstart -k "$DOMAIN/$LABEL"
+  echo "已启用角标支持。请用 HTTPS 从 iPhone 主屏幕打开 Agent Chat，再点「开启角标」。"
+}
+
 case "${1:-status}" in
   install) install "${2:-}" ;;
+  enable-push) enable_push ;;
   url)     url ;;
   start)   launchctl bootstrap "$DOMAIN" "$PLIST" 2>/dev/null || launchctl kickstart "$DOMAIN/$LABEL" ;;
   stop)    launchctl bootout "$DOMAIN/$LABEL" ;;
@@ -102,5 +112,5 @@ case "${1:-status}" in
   status)  launchctl list | /usr/bin/grep "$LABEL" || echo "未运行"; curl -s --noproxy '*' -o /dev/null -w "本机 http %{http_code}\n" "http://127.0.0.1:$PORT/" || true ;;
   passwd)  "$(service_python)" "$REPO/server.py" set-password ;;
   logs)    tail -n 50 "$DATA/server.log" ;;
-  *) echo "用法: agentchat install [--https-only]|url|start|stop|restart|status|passwd|logs"; exit 2 ;;
+  *) echo "用法: agentchat install [--https-only]|enable-push|url|start|stop|restart|status|passwd|logs"; exit 2 ;;
 esac

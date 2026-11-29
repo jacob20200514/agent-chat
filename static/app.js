@@ -40,12 +40,13 @@ function show(view) {
   if (view !== state.view && $('sheet').open) $('sheet').close();
   if (view !== 'chat') {
     leaveComposer();
-    if (view === 'login') { drafts.clear(); voiceJobs.clear(); }
+    if (view === 'login') { drafts.clear(); voiceJobs.clear(); leaveBadges(); }
     state.current = null; state.visit++;
   }
   state.view = view;
   for (const name of ['login', 'home', 'chat']) $(name).classList.toggle('on', name === view);
   layout();
+  if (view !== 'login') initBadges();
   if (listVisible()) pollHome();
   if (view === 'chat') pollChat();
 }
@@ -76,6 +77,7 @@ async function pollHome() {
     for (const session of data.sessions) {
       if (session.name !== state.current?.name) recordReply(session, false);
     }
+    updateBadge(data.badge);
     renderCards();
     $('home-status').textContent = '';
   } catch (error) {
@@ -107,6 +109,7 @@ try { readReplies = JSON.parse(localStorage.getItem('agentChatReadReplies')) || 
 function sessionKey(s) { return s.name + ':' + s.created; }
 function hasUnread(s) {
   const key = sessionKey(s), reply = observedReplies.get(key), seen = readReplies[key];
+  if (iconBadge?.enabled) return badgeUnread.has(key);
   return !!(s.agent && reply?.id && (reply.scope !== seen?.scope || reply.id !== seen?.id));
 }
 function recordReply(s, read) {
@@ -126,6 +129,96 @@ function recordReply(s, read) {
   }
   return wasUnread !== hasUnread(s);
 }
+// iOS only exposes these notifications to an installed home-screen web app, not a Safari tab.
+const canBadge = window.isSecureContext && navigator.standalone === true && 'setAppBadge' in navigator
+  && 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+let iconBadge, badgeUnread = new Set(), pushKey, badgeWorker, badgeInit, badgeEpoch = 0;
+const badgeReads = new Map();
+const badgeButton = $('badge-toggle');
+function renderBadgeButton() {
+  badgeButton.hidden = !pushKey || !badgeWorker;
+  badgeButton.textContent = iconBadge?.enabled ? '关闭角标' : '开启角标';
+}
+function syncIconBadge() {
+  if (badgeWorker && iconBadge) {
+    const {revision, count} = iconBadge;
+    badgeWorker.active?.postMessage({type: 'agent-chat-badge', revision, count});
+  }
+}
+function updateBadge(next) {
+  if (!canBadge || !next || state.view === 'login' || next.revision <= (iconBadge?.revision ?? -1)) return false;
+  iconBadge = next;
+  badgeUnread = new Set(next.unread);
+  if (!next.enabled) badgeReads.clear();
+  syncIconBadge(); renderBadgeButton();
+  return true;
+}
+function leaveBadges() {
+  if (!canBadge) return;
+  if (iconBadge?.count) navigator.clearAppBadge().catch(() => {});
+  badgeEpoch++;
+  iconBadge = pushKey = badgeWorker = badgeInit = null;
+  badgeReads.clear();
+  renderBadgeButton();
+}
+function initBadges() {
+  if (!canBadge || badgeInit || badgeWorker) return;
+  const epoch = badgeEpoch, current = () => epoch === badgeEpoch;
+  badgeInit = (async () => {
+    try {
+      const data = await api('/api/push', undefined, current);
+      if (!current() || !data.key) return;
+      updateBadge(data.badge);
+      if (listVisible()) renderCards();
+      await navigator.serviceWorker.register('/push-worker.js');
+      const worker = await navigator.serviceWorker.ready;
+      if (!current()) return;
+      badgeWorker = worker;
+      pushKey = Uint8Array.from(atob(data.key.replace(/-/g, '+').replace(/_/g, '/')), (ch) => ch.charCodeAt(0));
+      syncIconBadge(); renderBadgeButton();
+    } catch (_) { /* Chat stays available if the optional push feature cannot load. */ }
+    finally { if (current()) badgeInit = null; }
+  })();
+}
+badgeButton.addEventListener('click', async () => {
+  if (!badgeWorker || badgeButton.disabled) return;
+  const epoch = badgeEpoch, current = () => epoch === badgeEpoch;
+  badgeButton.disabled = true;
+  $('badge-status').textContent = '';
+  try {
+    if (iconBadge?.enabled) {
+      const data = await api('/api/push', {action: 'disable'}, current);
+      if (current()) { updateBadge(data.badge); renderCards(); }
+      const subscription = await badgeWorker?.pushManager.getSubscription();
+      if (subscription) await subscription.unsubscribe();
+    } else {
+      if (Notification.permission === 'denied') throw new Error('请到 iPhone「设置 → 通知」允许 Agent Chat 通知，并开启「标记」。');
+      // Start subscribe directly from the tap; Safari presents the per-app permission prompt here.
+      const subscription = await badgeWorker.pushManager.subscribe({userVisibleOnly: true, applicationServerKey: pushKey});
+      if (!current()) return;
+      const data = await api('/api/push', {action: 'enable', subscription: subscription.toJSON()}, current);
+      if (current()) {
+        updateBadge(data.badge); renderCards();
+        $('badge-status').textContent = '角标已开启，从下一条新回复开始计数。';
+      }
+    }
+  } catch (error) {
+    if (current()) $('badge-status').textContent = Notification.permission === 'denied'
+      ? '请到 iPhone「设置 → 通知」允许 Agent Chat 通知，并开启「标记」。' : '角标设置失败：' + error.message;
+  } finally { badgeButton.disabled = false; }
+});
+function readBadge(session) {
+  const reply = session.reply;
+  if (!iconBadge?.enabled || !reply?.id || !reply.at || (session.agent === 'pi' && session.state !== 'idle')) return;
+  const key = sessionKey(session), ref = [reply.scope, reply.id, reply.at], id = ref.join(':');
+  if (badgeReads.get(key) === id) return;
+  badgeReads.set(key, id);
+  const epoch = badgeEpoch, current = () => epoch === badgeEpoch;
+  api('/api/push', {action: 'read', session: key, ref}, current).then((data) => {
+    if (current() && updateBadge(data.badge) && listVisible()) renderCards();
+  }).catch(() => { if (current() && badgeReads.get(key) === id) badgeReads.delete(key); });
+}
+
 function openCard(card) {
   const session = state.sessions.find((s) => s.name === card.dataset.name);
   if (!session) return;
@@ -244,7 +337,9 @@ async function pollChat() {
     state.current = data.session; renderHeader();
     const textChanged = data.text !== undefined && data.text !== state.text;
     if (textChanged) { state.text = data.text; renderLog(data.text); }
-    if (recordReply(data.session, true) && listVisible()) renderCards();
+    const badgeChanged = updateBadge(data.badge);
+    readBadge(data.session);
+    if ((recordReply(data.session, true) || badgeChanged) && listVisible()) renderCards();
     state.version = data.version;
     if (state.failures) setStatus('已重新连接');
     state.failures = 0;
@@ -797,7 +892,10 @@ $('login-form').addEventListener('submit', async (event) => {
     if (firstRun && /已经设置/.test(error.message)) loginMode(false);
   }
 });
-$('logout').addEventListener('click', async () => { try { await api('/api/logout', {}); } catch (_) {} show('login'); });
+$('logout').addEventListener('click', async () => {
+  try { const data = await api('/api/logout', {}); updateBadge(data.badge); } catch (_) {}
+  show('login');
+});
 (async () => {
   try {
     const me = await api('/api/me');
