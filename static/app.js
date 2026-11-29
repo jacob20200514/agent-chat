@@ -5,17 +5,18 @@ const state = { view: 'login', sessions: [], options: {}, agents: {}, current: n
   usageSupported: false, transcriptionSupported: false };
 
 // A Blob body (a picture or recording) is sent as it is; anything else as JSON.
-async function api(path, body, isCurrent = () => true, signal) {
+async function api(path, body, isCurrent = () => true) {
   const raw = body instanceof Blob;
   const options = body === undefined ? { headers: { 'X-Agent-Chat': '1' } }
     : { method: 'POST', headers: { 'Content-Type': raw ? body.type || 'application/octet-stream' : 'application/json', 'X-Agent-Chat': '1' },
         body: raw ? body : JSON.stringify(body) };
-  const response = await fetch(path, { ...options, credentials: 'same-origin', cache: 'no-store', signal });
+  const response = await fetch(path, { ...options, credentials: 'same-origin', cache: 'no-store' });
   const data = await response.json().catch(() => ({}));
   if (response.status === 401 && path !== '/api/login') { if (isCurrent()) show('login'); throw new Error('请先登录'); }
   if (!response.ok) {
     const error = new Error(data.error || '请求失败（' + response.status + '）');
     error.code = data.code;
+    error.data = data;
     throw error;
   }
   return data;
@@ -39,7 +40,7 @@ function show(view) {
   if (view !== state.view && $('sheet').open) $('sheet').close();
   if (view !== 'chat') {
     leaveComposer();
-    if (view === 'login') drafts.clear();
+    if (view === 'login') { drafts.clear(); voiceJobs.clear(); }
     state.current = null; state.visit++;
   }
   state.view = view;
@@ -260,13 +261,14 @@ async function pollChat() {
   state.timer = setTimeout(pollChat, delay);
 }
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) { cancelVoice(); stopPolling(); }
+  if (document.hidden) { leaveVoicePage(); stopPolling(); }
   else if (state.view !== 'login') show(state.view);
 });
-window.addEventListener('pagehide', () => cancelVoice());
+window.addEventListener('pagehide', leaveVoicePage);
 
-async function act(action, body, working, visit = state.visit, valid = () => true) {
-  const isCurrent = () => state.view === 'chat' && state.visit === visit && valid();
+const sendMenuCodes = ['CODEX_USAGE_OPEN', 'CODEX_WARNINGS_OPEN', 'PI_PICKER_OPEN', 'VOICE_CHOICE_OPEN'];
+async function act(action, body, working, visit = state.visit) {
+  const isCurrent = () => state.view === 'chat' && state.visit === visit;
   const attempts = action === 'send' ? 3 : 1;
   for (let attempt = 0; attempt < attempts && isCurrent(); attempt++) {
     setStatus(working || '处理中…');
@@ -277,11 +279,10 @@ async function act(action, body, working, visit = state.visit, valid = () => tru
     } catch (error) {
       if (!isCurrent()) return false;
       setStatus(error.message, true);
-      if (['CODEX_USAGE_OPEN', 'CODEX_WARNINGS_OPEN', 'PI_PICKER_OPEN', 'VOICE_CHOICE_OPEN'].includes(error.code)) {
+      if (sendMenuCodes.includes(error.code)) {
         $('keys').classList.add('on');
         return false;
       }
-      if (error.code === 'VOICE_SESSION_CHANGED') return false;
     }
   }
   return false;
@@ -296,13 +297,17 @@ function leaveComposer() {
     else drafts.delete(key);
   }
   voiceMode = false;
-  cancelVoice();
-  voiceStatus('');
+  leaveVoicePage();
 }
 
 const VOICE_SECONDS = 120, VOICE_BYTES = 8 * 1024 * 1024;
 const mic = $('mic'), holdToTalk = $('voice-hold');
-let voice = null, voiceMode = false;
+let voice = null, voiceMode = false; // An unconfirmed press belongs to the open composer.
+const voiceJobs = new Map();       // Released recordings and their results belong to the original session.
+const voiceKey = (session) => session?.agent ? sessionKey(session) + ':' + session.agent : undefined;
+const currentVoice = () => voice || voiceJobs.get(voiceKey(state.current));
+const liveVoice = (job) => voice === job || voiceJobs.get(job.key) === job;
+const voiceBusy = () => { const job = currentVoice(); return !!job && job.phase !== 'done'; };
 // WebKit advertises Opus/WebM, but its recordings can have broken audio timestamps.
 // Prefer Apple's AAC/MP4 path whenever available; keep WebM for browsers without MP4.
 const recordTypes = ['audio/mp4;codecs=mp4a.40.2', 'audio/mp4', 'audio/webm;codecs=opus', 'audio/webm'];
@@ -310,161 +315,177 @@ function recordType() {
   return window.isSecureContext && navigator.mediaDevices?.getUserMedia && window.MediaRecorder?.isTypeSupported
     ? recordTypes.find((type) => MediaRecorder.isTypeSupported(type)) : undefined;
 }
-function voiceStatus(text, error = false) {
-  const status = $('voice-status');
-  if (status.textContent !== text) status.textContent = text;
-  $('voice-row').hidden = !text && !voice;
-  $('voice-row').classList.toggle('error', error);
+function voiceStatus(job, text, error = false) {
+  job.status = text; job.error = error;
+  if (currentVoice() === job) renderVoice();
 }
 function renderVoice() {
   const session = state.current;
   const usable = !!session?.agent && !session.dead && session.state !== 'exited';
   const available = usable && state.transcriptionSupported && !!recordType();
   if (!available) voiceMode = false;
-  if (voice && (!available || voice.agent !== session.agent || voice.key !== sessionKey(session))) cancelVoice('Agent 会话已变化，已停止语音操作。');
+  if (voice && (!available || voice.key !== voiceKey(session))) discardPress();
+  const job = currentVoice(), phase = job?.phase, status = $('voice-status');
+  const text = job?.status || '';
+  if (status.textContent !== text) status.textContent = text;
+  $('voice-row').hidden = !text;
+  $('voice-row').classList.toggle('error', !!job?.error);
   mic.hidden = !available;
   mic.disabled = sending;
   mic.classList.toggle('voice-mode', voiceMode);
   mic.title = voiceMode ? '切换到文字输入' : '切换到按住说话';
   mic.setAttribute('aria-label', mic.title);
-  const send = $('send'), phase = voice?.phase;
+  const send = $('send');
   input.hidden = send.hidden = voiceMode;
   holdToTalk.hidden = !voiceMode;
   const held = phase === 'recording' || phase === 'limit';
   holdToTalk.classList.toggle('listening', held);
-  holdToTalk.classList.toggle('discard', !!voice?.discard);
+  holdToTalk.classList.toggle('discard', !!job?.discard);
   holdToTalk.disabled = sending || ['finishing', 'sending', 'failed'].includes(phase);
-  const label = phase === 'finishing' ? '转写中…' : phase === 'sending' ? '发送中…' : phase === 'failed' ? '语音文字未确认发送'
-    : phase === 'permission' ? '正在开启麦克风…' : held ? (voice.discard ? '松开取消' : '松开发送') : '按住说话';
+  const label = phase === 'finishing' ? '转写并发送中…' : phase === 'sending' ? '发送中…' : phase === 'failed' ? '语音文字未确认发送'
+    : phase === 'permission' ? '正在开启麦克风…' : held ? (job.discard ? '松开取消' : '松开发送') : '按住说话';
   if (holdToTalk.textContent !== label) holdToTalk.textContent = label;
   const cancel = $('voice-cancel');
-  cancel.hidden = !voice || phase === 'sending';
+  cancel.hidden = !voice && phase !== 'failed';
   cancel.textContent = phase === 'failed' ? '关闭' : '取消';
   $('voice-retry').hidden = phase !== 'failed';
-  send.disabled = !!(session?.dead || sending || voice || voiceMode);
-}
-function activeVoice(job) {
-  return voice === job && state.view === 'chat' && state.visit === job.visit && state.current?.agent === job.agent
-    && sessionKey(state.current) === job.key;
+  send.disabled = !!(session?.dead || sending || voiceBusy() || voiceMode);
 }
 function releaseMic(job) {
   const stream = job.stream;
   job.stream = null;
   for (const track of stream?.getTracks() || []) track.stop();
 }
-function cancelVoice(message = '', error = false) {
+function discardPress() {
   const job = voice;
   if (!job) return;
   voice = null;
   clearInterval(job.timer);
-  job.controller?.abort();
   if (job.recorder && job.recorder.state !== 'inactive') job.recorder.stop();
   releaseMic(job);
   job.chunks.length = 0;
-  voiceStatus(message, error);
-  renderVoice();
+}
+function leaveVoicePage() {
+  if (voice) { discardPress(); renderVoice(); }
+}
+function finishVoice(job, text, error = false) {
+  if (!liveVoice(job)) return;
+  if (voice === job) discardPress();
+  voiceJobs.set(job.key, {phase: 'done', status: text, error});
+  if (job.key === voiceKey(state.current)) renderVoice();
+}
+function commitVoice(job) {
+  voice = null;
+  job.phase = 'finishing';
+  voiceJobs.set(job.key, job);
+  state.stick = true;
+  voiceStatus(job, '转写并发送中… 可以离开此会话。');
 }
 function finishRecording(job, capped = false) {
-  if (!activeVoice(job) || job.phase !== 'recording') return;
-  if (job.recorder.state === 'inactive') return cancelVoice('录音中断，请重新录制。', true);
-  job.phase = capped ? 'limit' : 'finishing';
+  if (voice !== job || job.phase !== 'recording') return;
+  if (job.recorder.state === 'inactive') return finishVoice(job, '录音中断，请重新录制。', true);
+  if (capped) {
+    job.phase = 'limit';
+    voiceStatus(job, '已到录音上限，松开后转写并发送。');
+  } else commitVoice(job);
   clearInterval(job.timer);
   job.recorder.stop();
   releaseMic(job);
-  voiceStatus(capped ? '已到录音上限，松开后转写并发送。' : '转写中…'); renderVoice();
 }
 function releasePress(job) {
-  if (job.discard) return cancelVoice('已取消录音。');
-  if (job.phase === 'permission') return cancelVoice('麦克风开启后，请再按住说话。');
+  if (job.discard) return finishVoice(job, '已取消录音。');
+  if (job.phase === 'permission') return finishVoice(job, '麦克风开启后，请再按住说话。');
   if (job.phase === 'recording') return finishRecording(job);
   if (job.phase === 'limit') {
-    job.phase = 'finishing';
-    voiceStatus('转写中…'); renderVoice();
+    commitVoice(job);
     if (job.stopped) uploadVoice(job);
   }
 }
-async function sendVoice(job) {
-  if (!activeVoice(job) || !job.message || job.phase === 'sending') return;
-  job.phase = 'sending';
-  state.stick = true;
-  voiceStatus('正在发送语音文字…'); renderVoice();
-  // Same id for network retries and an explicit retry. The usual chat poll renders the real message.
-  const sent = await act('send', job.message, '发送语音文字…', job.visit, () => activeVoice(job));
-  if (!activeVoice(job)) return;
-  if (sent) return cancelVoice('已发送。');
-  job.phase = 'failed';
-  voiceStatus('语音文字未确认发送，可重试。', true); renderVoice();
-}
-$('voice-retry').addEventListener('click', () => { if (voice?.phase === 'failed') sendVoice(voice); });
-async function uploadVoice(job) {
-  if (!activeVoice(job)) return;
-  const blob = new Blob(job.chunks, { type: job.recorder.mimeType || job.type });
-  job.chunks.length = 0;
-  if (!blob.size) return cancelVoice('没有收到录音，请重新录制。', true);
-  job.controller = new AbortController();
+async function deliverVoice(job, path, body) {
+  const isCurrent = () => state.view === 'chat' && currentVoice() === job;
   try {
-    const { text } = await api('/api/transcribe', blob, () => activeVoice(job), job.controller.signal);
-    if (!activeVoice(job)) return;
-    if (typeof text !== 'string' || !text.trim()) return cancelVoice('没有听到语音，请重新录制。', true);
-    job.message = { text, id: newMessageId(), voice_session: { agent: job.agent, created: job.created } };
-    sendVoice(job);
+    await api(path, body, isCurrent);
+    finishVoice(job, '已发送。');
   } catch (error) {
-    if (activeVoice(job)) cancelVoice(error instanceof TypeError ? '录音上传失败，请检查连接后重录。' : error.message, true);
+    if (!liveVoice(job)) return;
+    const text = error.data?.text;
+    if (typeof text === 'string' && text.trim()) job.message = { text, id: job.id, voice_session: job.target };
+    const detail = error instanceof TypeError ? '语音文字未确认发送，请查看原会话。' : error.message;
+    if (!job.message) return finishVoice(job, detail, true);
+    job.phase = 'failed';
+    if (isCurrent() && sendMenuCodes.includes(error.code)) $('keys').classList.add('on');
+    voiceStatus(job, detail, true);
   }
+}
+$('voice-retry').addEventListener('click', () => {
+  const job = currentVoice();
+  if (job?.phase !== 'failed') return;
+  job.phase = 'sending'; state.stick = true;
+  voiceStatus(job, '正在发送语音文字…');
+  deliverVoice(job, job.path + '/send', job.message);
+});
+function uploadVoice(job) {
+  const blob = new Blob(job.chunks, { type: job.recorder.mimeType || job.type });
+  job.chunks.length = 0; job.recorder = null;
+  if (!blob.size) return finishVoice(job, '没有收到录音，请重新录制。', true);
+  // The Mac sends this to the recorded session without another request from the browser.
+  const query = new URLSearchParams({ ...job.target, id: job.id });
+  deliverVoice(job, job.path + '/voice?' + query, blob);
 }
 mic.addEventListener('click', () => {
   if (mic.hidden || sending || !state.current) return;
   voiceMode = !voiceMode;
   if (voiceMode) input.blur();
-  else if (['permission', 'recording', 'limit'].includes(voice?.phase)) cancelVoice('已取消录音。');
-  if (!voice) voiceStatus('');
+  else if (voice) finishVoice(voice, '已取消录音。');
+  if (currentVoice()?.phase === 'done') voiceJobs.delete(voiceKey(state.current));
   renderVoice();
   if (!voiceMode) { input.dispatchEvent(new Event('input')); input.focus(); }
 });
 async function startPress(trigger) {
   const type = recordType();
-  if (!type || !voiceMode || voice || sending || !state.current) return;
-  const { agent, created } = state.current;
-  const job = voice = { trigger, type, visit: state.visit, key: sessionKey(state.current), agent, created,
-    phase: 'permission', bytes: 0, chunks: [] };
-  voiceStatus('等待麦克风权限…'); renderVoice();
+  if (!type || !voiceMode || voiceBusy() || sending || !state.current) return;
+  const { name, agent, created } = state.current, key = voiceKey(state.current);
+  voiceJobs.delete(key);
+  const job = voice = { trigger, type, key, target: { agent, created }, id: newMessageId(),
+    path: '/api/sessions/' + encodeURIComponent(name), phase: 'permission', bytes: 0, chunks: [] };
+  voiceStatus(job, '等待麦克风权限…');
   try {
     job.stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    if (!activeVoice(job)) { releaseMic(job); return; }
+    if (voice !== job) { releaseMic(job); return; }
     for (const track of job.stream.getTracks()) track.addEventListener('ended', () => {
-      if (activeVoice(job) && job.phase === 'recording') cancelVoice('麦克风已断开，请重新录制。', true);
+      if (voice === job && job.phase === 'recording') finishVoice(job, '麦克风已断开，请重新录制。', true);
     });
     job.recorder = new MediaRecorder(job.stream, { mimeType: type, audioBitsPerSecond: 64000 });
     job.recorder.ondataavailable = ({ data }) => {
-      if (!activeVoice(job) || !data.size) return;
+      if (!liveVoice(job) || !data.size) return;
       job.bytes += data.size;
-      if (job.bytes > VOICE_BYTES) cancelVoice('录音超过 8 MB，请录短一点。', true);
+      if (job.bytes > VOICE_BYTES) finishVoice(job, '录音超过 8 MB，请录短一点。', true);
       else job.chunks.push(data);
     };
     job.recorder.onstop = () => {
-      if (!activeVoice(job)) return;
+      if (!liveVoice(job)) return;
       job.stopped = true;
       if (job.phase === 'finishing') uploadVoice(job);
-      else if (job.phase !== 'limit') cancelVoice('录音中断，请重新录制。', true);
+      else if (job.phase !== 'limit') finishVoice(job, '录音中断，请重新录制。', true);
     };
-    job.recorder.onerror = () => { if (activeVoice(job)) cancelVoice('录音中断，请重新录制。', true); };
+    job.recorder.onerror = () => finishVoice(job, '录音中断，请重新录制。', true);
     job.recorder.start(1000);
     job.phase = 'recording';
     const start = performance.now();
     const instruction = trigger.pointerId === undefined ? '' : ' · 上滑取消';
-    voiceStatus('录音中 0 秒' + instruction); renderVoice();
+    voiceStatus(job, '录音中 0 秒' + instruction);
     job.timer = setInterval(() => {
       const elapsed = (performance.now() - start) / 1000;
       // Leave room for the codec's final frame; at the limit still wait for the user to release.
       if (elapsed >= VOICE_SECONDS - 0.5) finishRecording(job, true);
-      else voiceStatus(`录音中 ${Math.floor(elapsed)} 秒` + instruction);
+      else voiceStatus(job, `录音中 ${Math.floor(elapsed)} 秒` + instruction);
     }, 250);
   } catch (error) {
-    if (activeVoice(job)) cancelVoice(error.name === 'NotAllowedError' ? '麦克风权限未开启，请在浏览器设置中允许。' : '无法打开麦克风，请检查设备。', true);
+    finishVoice(job, error.name === 'NotAllowedError' ? '麦克风权限未开启，请在浏览器设置中允许。' : '无法打开麦克风，请检查设备。', true);
   }
 }
 holdToTalk.addEventListener('pointerdown', (event) => {
-  if (event.button !== 0 || !event.isPrimary || !voiceMode || voice || sending) return;
+  if (event.button !== 0 || !event.isPrimary || !voiceMode || voiceBusy() || sending) return;
   if (event.isTrusted) holdToTalk.setPointerCapture(event.pointerId);
   event.preventDefault();
   startPress({ pointerId: event.pointerId, startY: event.clientY });
@@ -479,7 +500,7 @@ function updateDiscard(event) {
 holdToTalk.addEventListener('pointermove', updateDiscard);
 holdToTalk.addEventListener('pointerup', (event) => { if (updateDiscard(event)) releasePress(voice); });
 for (const eventName of ['pointercancel', 'lostpointercapture']) holdToTalk.addEventListener(eventName, (event) => {
-  if (holding(voice) && voice.trigger.pointerId === event.pointerId) cancelVoice('已取消录音。');
+  if (holding(voice) && voice.trigger.pointerId === event.pointerId) finishVoice(voice, '已取消录音。');
 });
 holdToTalk.addEventListener('contextmenu', (event) => event.preventDefault());
 holdToTalk.addEventListener('keydown', (event) => {
@@ -493,9 +514,12 @@ holdToTalk.addEventListener('keyup', (event) => {
   releasePress(voice);
 });
 holdToTalk.addEventListener('blur', () => {
-  if (holding(voice) && voice.trigger.key) cancelVoice('已取消录音。');
+  if (holding(voice) && voice.trigger.key) finishVoice(voice, '已取消录音。');
 });
-$('voice-cancel').addEventListener('click', () => cancelVoice(voice?.phase === 'failed' ? '' : '已取消录音。'));
+$('voice-cancel').addEventListener('click', () => {
+  if (voice) finishVoice(voice, '已取消录音。');
+  else if (currentVoice()?.phase === 'failed') { voiceJobs.delete(voiceKey(state.current)); renderVoice(); }
+});
 // With a hardware keyboard Enter sends and Ctrl+Enter (or Cmd/Shift+Enter) breaks the line. On a phone the
 // on-screen Enter stays a newline -- there is no Ctrl there -- and the send button sends.
 const hardwareKeys = matchMedia('(hover: hover) and (pointer: fine)');
@@ -536,7 +560,7 @@ $('attached').addEventListener('click', (event) => {
 $('compose').addEventListener('submit', async (event) => {
   event.preventDefault();
   const pictures = attached, visit = state.visit, isCurrent = () => visit === state.visit;
-  let text = input.value; if ((!text.trim() && !pictures.length) || $('send').disabled || sending || voice || voiceMode) return;
+  let text = input.value; if ((!text.trim() && !pictures.length) || $('send').disabled || sending || voiceBusy() || voiceMode) return;
   // One id per message: a retry after a dropped connection cannot type it into the agent twice.
   const id = newMessageId();
   sending = true; renderVoice(); state.stick = true;
@@ -555,7 +579,7 @@ $('compose').addEventListener('submit', async (event) => {
     if (!isCurrent()) return;
     if (pictures.length) text = (text.trim() ? text.trimEnd() : '请看图片') + '\n' + pictures.map((item) => '图片：' + item.path).join('\n');
     const sent = await act('send', { text, id }, '发送中…', visit);
-    if (sent && isCurrent()) { input.value = ''; input.style.height = 'auto'; clearAttached(); voiceStatus(''); }
+    if (sent && isCurrent()) { input.value = ''; input.style.height = 'auto'; clearAttached(); voiceJobs.delete(voiceKey(state.current)); }
   } finally {
     sending = false;
     if (state.current) renderVoice();

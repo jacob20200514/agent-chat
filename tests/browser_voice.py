@@ -32,20 +32,25 @@ window.MediaRecorder = class {
     queueMicrotask(() => { this.ondataavailable({data: new Blob(['recorded'])}); this.onstop(); });
   }
 };
+function send(name, body, background = false) {
+  sends.push({name, ...body, background});
+  if (voiceMenu) return response({code: 'VOICE_CHOICE_OPEN', error: '请先退出菜单', ...(background && {text: body.text})}, 409);
+  output[name].push('❯ ' + body.text);
+  return response({});
+}
 window.fetch = async (url, options) => {
   if (url === '/api/me') return response({login: true, password_set: true});
   if (url === '/api/sessions') return response({sessions: Object.values(sessions), agents:{}, options:{}, transcription_supported: true});
-  if (url === '/api/transcribe') return new Promise(resolve => uploads.push({options, reply: (data, status) => resolve(response(data, status))}));
   if (url === '/api/upload') { imageUploads++; return response({path: '/tmp/test.png'}); }
   const [,name,action] = url.match(/^\/api\/sessions\/([^/]+)\/(\w+)/);
   if (action === 'output') return response({session: sessions[name], text: ['Ready', ...output[name]].join('\n\n'), version: String(output[name].length)});
-  if (action === 'send') {
-    const body = JSON.parse(options.body);
-    sends.push({name, ...body});
-    if (voiceMenu) return response({code: 'VOICE_CHOICE_OPEN', error: '请先退出菜单'}, 409);
-    output[name].push('❯ ' + body.text);
-    return response({});
+  if (action === 'voice') {
+    const query = new URL(url, location.href).searchParams;
+    const args = {id: query.get('id'), voice_session: {agent: query.get('agent'), created: Number(query.get('created'))}};
+    return new Promise(resolve => uploads.push({options, reply: (data, status = 200) =>
+      resolve(status === 200 ? send(name, {...args, text: data.text}, true) : response(data, status))}));
   }
+  if (action === 'send') return send(name, JSON.parse(options.body));
   throw Error(url);
 };
 const q = (id) => document.getElementById(id);
@@ -66,6 +71,10 @@ function pointer(type, y = 160) {
 }
 const press = () => pointer('pointerdown');
 const release = () => pointer('pointerup');
+function visibility(hidden) {
+  Object.defineProperty(document, 'hidden', { configurable: true, value: hidden });
+  document.dispatchEvent(new Event('visibilitychange'));
+}
 const enter = (opts) => q('input').dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', cancelable:true, ...opts}));
 window.addEventListener('load', async () => {
   const result = document.body.appendChild(document.createElement('pre')); result.id = 'voice-test';
@@ -96,7 +105,7 @@ window.addEventListener('load', async () => {
     uploads[0].reply({text:'Termius 和 tmux'});
     await wait(() => status().includes('已发送'), 'transcript not sent after release');
     check(q('input').hidden && hold.textContent === '按住说话' && sends.length === 1 && sends[0].name === 'A' &&
-      sends[0].text === 'Termius 和 tmux' && sends[0].voice_session.agent === 'claude' && sends[0].voice_session.created === 1 && imageUploads === 0,
+      sends[0].text === 'Termius 和 tmux' && sends[0].background && sends[0].voice_session.agent === 'claude' && sends[0].voice_session.created === 1 && imageUploads === 0,
       'release did not send just the transcript to the original agent');
     await wait(() => document.querySelector('#log .block.user')?.textContent.includes('Termius 和 tmux'), 'transcript did not become a user bubble');
     q('mic').click();
@@ -125,15 +134,34 @@ window.addEventListener('load', async () => {
     uploads[2].reply({error:'测试转写失败'}, 503);
     await wait(() => status().includes('测试转写失败'), 'failure not displayed');
     check(!q('attached').hidden && q('input').value === '原草稿，还在编辑' && sends.length === 3, 'failure lost draft or image or sent something');
-    press(); await wait(recording, 'stale recording did not start');
-    release(); await wait(() => uploads.length === 4, 'missing fourth upload');
-    open('B'); q('input').value = 'B 的草稿'; open('A');
-    uploads[3].reply({text:'这是迟到的录音'});
+    press(); await wait(recording, 'switch-session recording did not start');
+    release(); open('B'); // Switch before the recorder even dispatches its final chunk.
+    q('input').value = 'B 的草稿';
+    await wait(() => uploads.length === 4, 'navigation dropped audio before upload');
+    uploads[3].reply({text:'切换会话后仍发送'});
     await sleep(60);
-    check(uploads[3].options.signal.aborted && q('input').value === '原草稿，还在编辑' && hold.hidden, 'stale response modified revisited draft');
-    check(sends.length === 3, 'stale transcription caused an unexpected send');
-    q('send').click(); await wait(() => sends.length === 4 && !q('input').value && !q('send').disabled, 'manual send failed');
-    check(sends[3].name === 'A' && sends[3].text === '原草稿，还在编辑' && !sends[3].voice_session, 'incorrect manual send');
+    check(sends.length === 4 && sends[3].background && sends[3].name === 'A' && sends[3].text === '切换会话后仍发送', 'background upload went to the wrong chat or sent twice');
+    check(!status() && q('input').value === 'B 的草稿' && hold.hidden && !q('send').disabled, 'background send changed the active composer');
+    open('A');
+    check(status().includes('已发送') && q('input').value === '原草稿，还在编辑' && hold.hidden, 'returning to original chat lost voice result or draft');
+    q('mic').click(); press(); await wait(recording, 'background recording did not start');
+    release(); await wait(() => uploads.length === 5, 'no upload before backgrounding');
+    visibility(true); window.dispatchEvent(new Event('pagehide'));
+    voiceMenu = true;
+    uploads[4].reply({text:'切到后台后继续转写'});
+    await sleep(60);
+    visibility(false);
+    check(sends.length === 5 && sends[4].background && sends[4].name === 'A' && !q('voice-retry').hidden && status().includes('退出菜单'), 'backgrounding lost the send attempt or its retry');
+    voiceMenu = false; q('voice-retry').click();
+    await wait(() => sends.length === 6 && status().includes('已发送'), 'background voice retry failed');
+    check(sends[5].id === sends[4].id && sends[5].text === '切到后台后继续转写', 'background retry changed message identity');
+    press(); await wait(recording, 'unreleased recording did not start');
+    q('back').click(); release();
+    await sleep(30);
+    check(uploads.length === 5 && !recording(), 'leaving before release sent a recording');
+    open('A');
+    q('send').click(); await wait(() => sends.length === 7 && !q('input').value && !q('send').disabled, 'manual send failed');
+    check(sends[6].name === 'A' && sends[6].text === '原草稿，还在编辑' && !sends[6].voice_session, 'incorrect manual send');
     open('B'); check(q('input').value === 'B 的草稿', 'draft entered the wrong chat');
     open('Shell'); check(q('mic').hidden && !q('send').disabled, 'Shell unexpectedly got a microphone or lost send');
     result.textContent = 'PASS';

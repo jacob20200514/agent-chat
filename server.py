@@ -27,6 +27,7 @@ from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, unquote
 
 import model_catalogs
 import reply_status
@@ -1171,6 +1172,42 @@ def clear_trust_prompt(name):
     raise RuntimeError('未发送：信任此目录的提示还没关掉，请用方向键选信任后重发')
 
 
+def deliver_message(name, body, session=None):
+    """Called under the session lock, by both text sends and completed voice uploads."""
+    text, message_id = str(body.get('text') or ''), str(body.get('id') or '')
+    if not text.strip():
+        return 400, {'error': '内容为空'}
+    with state_lock:
+        sent = seen_messages.setdefault(name, [])
+        if message_id and message_id in sent:
+            return 200, {'duplicate': True}
+    from_voice = 'voice_session' in body
+    if from_voice:
+        # A released recording is not permission to type into a Shell or a replacement session.
+        session = find_session(name)
+        source = body['voice_session']
+        if (not isinstance(source, dict) or not session['agent'] or session['dead']
+                or not session['_agent_process'] or session['state'] == 'exited'
+                or source.get('agent') != session['agent'] or source.get('created') != session['created']):
+            return 409, {'code': 'VOICE_SESSION_CHANGED', 'error': 'Agent 会话已变化，语音文字未发送。'}
+    view = screen(name) if from_voice or session['agent'] in ('codex', 'pi') else ''
+    if session['agent'] == 'codex':
+        if codex_warnings_view(view):
+            return 409, {'code': 'CODEX_WARNINGS_OPEN', 'error': '未发送。请点「Esc」退出 Codex 警告面板后重发。'}
+        if codex_usage_view(view):
+            return 409, {'code': 'CODEX_USAGE_OPEN', 'error': '未发送。请点「Esc」退出 Codex 用量页后重发。'}
+    if session['agent'] == 'pi' and pi_picker(view):
+        return 409, {'code': 'PI_PICKER_OPEN', 'error': '未发送。请点 Esc 退出 Pi 选择菜单后重发。'}
+    if from_voice and choice_menu(view):
+        return 409, {'code': 'VOICE_CHOICE_OPEN', 'error': 'Agent 正在等你选菜单；处理后再重试发送语音文字。'}
+    if session['agent'] in ('claude', 'codebuddy'):
+        clear_trust_prompt(name)
+    with state_lock:
+        sent.append(message_id); del sent[:-200]
+    send_text(name, text)
+    return 200, {}
+
+
 # ---- http -----------------------------------------------------------------------------------------
 
 class Handler(BaseHTTPRequestHandler):
@@ -1297,16 +1334,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = self.path.split('?')[0]
+        voice = re.fullmatch(r'/api/sessions/([^/]+)/voice', path)
         try:
-            if path == '/api/transcribe':
-                # This endpoint never reuses a connection with an unread or partial upload.
+            if voice or path == '/api/transcribe':
+                # Never reuse a connection with an unread or partial audio upload.
                 self.close_connection = True
             if self.refused():
                 return
             if not self.same_origin():
                 return self.reply(403, {'error': 'forbidden'})
-            if path == '/api/transcribe':
-                return self.transcribe()
+            if voice or path == '/api/transcribe':
+                return self.transcribe(unquote(voice[1]) if voice else None)
             if path == '/api/upload':
                 return self.upload()
             body = self.body()
@@ -1358,41 +1396,8 @@ class Handler(BaseHTTPRequestHandler):
                 if action != 'send' and (session['state'] == 'exited' or not session['agent']):
                     return self.reply(409, {'error': 'Agent 没有在这个会话里运行'})
                 if action == 'send':
-                    text, message_id = str(body.get('text') or ''), str(body.get('id') or '')
-                    if not text.strip():
-                        return self.reply(400, {'error': '内容为空'})
-                    with state_lock:
-                        sent = seen_messages.setdefault(name, [])
-                        if message_id and message_id in sent:
-                            return self.reply(200, {'duplicate': True})
-                    from_voice = 'voice_session' in body
-                    if from_voice:
-                        # A released recording is not permission to type into a Shell or a new pane.
-                        current = find_session(name)
-                        source = body['voice_session']
-                        if (not isinstance(source, dict) or not current['agent'] or current['dead']
-                                or not current['_agent_process'] or current['state'] == 'exited'
-                                or source.get('agent') != current['agent'] or source.get('created') != current['created']):
-                            return self.reply(409, {'code': 'VOICE_SESSION_CHANGED', 'error': 'Agent 会话已变化，语音文字未发送。'})
-                        session = current
-                    view = screen(name) if from_voice or session['agent'] in ('codex', 'pi') else ''
-                    if session['agent'] == 'codex':
-                        if codex_warnings_view(view):
-                            return self.reply(409, {'code': 'CODEX_WARNINGS_OPEN',
-                                                    'error': '未发送。请点「Esc」退出 Codex 警告面板后重发。'})
-                        if codex_usage_view(view):
-                            return self.reply(409, {'code': 'CODEX_USAGE_OPEN',
-                                                    'error': '未发送。请点「Esc」退出 Codex 用量页后重发。'})
-                    if session['agent'] == 'pi' and pi_picker(view):
-                        return self.reply(409, {'code': 'PI_PICKER_OPEN', 'error': '未发送。请点 Esc 退出 Pi 选择菜单后重发。'})
-                    if from_voice and choice_menu(view):
-                        return self.reply(409, {'code': 'VOICE_CHOICE_OPEN', 'error': 'Agent 正在等你选菜单；处理后再重试发送语音文字。'})
-                    if session['agent'] in ('claude', 'codebuddy'):
-                        clear_trust_prompt(name)
-                    with state_lock:
-                        sent.append(message_id); del sent[:-200]
-                    send_text(name, text)
-                elif action == 'new':
+                    return self.reply(*deliver_message(name, body, session))
+                if action == 'new':
                     agent = session['agent']
                     slash(name, AGENTS[agent]['new'], agent=agent)
                 elif session['agent'] == 'pi':
@@ -1404,6 +1409,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, {})
             finally:
                 lock.release()
+        except (BrokenPipeError, ConnectionResetError):
+            return
         except KeyError:
             return self.reply(404, {'error': '会话不存在或已关闭'})
         except (ValueError, json.JSONDecodeError):
@@ -1427,9 +1434,16 @@ class Handler(BaseHTTPRequestHandler):
             login_failures.update(count=0, until=0.0)
         return self.logged_in(bool(body.get('remember')))
 
-    def transcribe(self):
-        if not login_valid(self.token()):
+    def transcribe(self, name=None):
+        token = self.token()
+        if not login_valid(token):
             return self.reply(401, {'error': '请先登录'})
+        if name is not None:
+            params = parse_qs(self.path.partition('?')[2])
+            agent, created, message_id = (params.get(key, [''])[0] for key in ('agent', 'created', 'id'))
+            if (not NAME_RE.fullmatch(name) or agent not in AGENTS or not re.fullmatch(r'[0-9]{1,12}', created)
+                    or not re.fullmatch(r'[A-Za-z0-9-]{1,80}', message_id)):
+                return self.reply(400, {'error': '录音的目标会话无效。'})
         config = voice_transcription.configuration(DATA)
         if not config:
             return self.reply(503, {'error': '这台 Mac 未配置本地语音转写。'})
@@ -1459,7 +1473,6 @@ class Handler(BaseHTTPRequestHandler):
             self.connection.settimeout(voice_transcription.UPLOAD_TIMEOUT)
             text = voice_transcription.transcribe(data, config)
             print('voice %.2fs ok' % (time.monotonic() - start), flush=True)
-            return self.reply(200, {'text': text})
         except TimeoutError:
             return self.reply(408, {'error': '录音上传超时，请重新录制。'})
         except voice_transcription.VoiceError as exc:
@@ -1473,6 +1486,27 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(503, {'error': '本地转写暂不可用，请稍后重试或直接打字。'})
         finally:
             voice_lock.release()
+        if name is None:
+            return self.reply(200, {'text': text})
+        # The whole audio is on the Mac now. Deliver before writing a response, even if the
+        # browser has suspended the page or gone away. Don't hold the session lock while transcribing.
+        message = {'text': text, 'id': message_id, 'voice_session': {'agent': agent, 'created': int(created)}}
+        lock = session_lock(name)
+        if not lock.acquire(timeout=20):
+            return self.reply(409, {'error': '这个会话正在处理另一项操作，请稍后重试发送语音文字。', 'text': text})
+        try:
+            if not login_valid(token):
+                return self.reply(401, {'error': '请先登录'})
+            status, result = deliver_message(name, message)
+        except KeyError:
+            return self.reply(404, {'error': '原会话不存在或已关闭，语音文字未发送。'})
+        except Exception:
+            return self.reply(503, {'error': '语音文字未确认发送，请回到原会话查看。'})
+        finally:
+            lock.release()
+        if status != 200 and result.get('code') != 'VOICE_SESSION_CHANGED':
+            result['text'] = text  # Retry the send, not the recording or the transcription.
+        return self.reply(status, result)
 
     def upload(self):
         """A picture's raw bytes in, its saved path out. The body is read only after the login and size checks;

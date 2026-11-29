@@ -1,4 +1,4 @@
-"""Local transcription uses a separate, bounded request and never sends to a pane."""
+"""Transcription is bounded; a released recording is delivered only to its original agent."""
 import concurrent.futures
 from contextlib import closing
 import http.client
@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -63,6 +64,58 @@ class VoiceAPI(unittest.TestCase):
         opts = ['-c:a', 'aac', '-movflags', '+frag_keyframe+empty_moov'] if fmt == 'mp4' else ['-c:a', 'libopus']
         return subprocess.check_output([FFMPEG, '-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=400',
                                         '-t', str(seconds), *opts, '-f', fmt, '-'])
+
+    voice_path = '/api/sessions/demo/voice?agent=pi&created=123&id=one-recording'
+    live_session = {'name': 'demo', 'agent': 'pi', 'created': 123, 'state': 'unknown', 'dead': False,
+                    '_agent_process': (700, 50)}
+
+    def test_voice_upload_sends_after_browser_disconnects(self):
+        self.configure('print(1)')
+        received, resume, delivered = threading.Event(), threading.Event(), threading.Event()
+
+        def transcription(data, _):
+            received.set()
+            if data != b'recording' or not resume.wait(3):
+                raise AssertionError('audio incomplete or transcription did not resume')
+            return '后台转好的文字'
+
+        with patch.object(voice, 'transcribe', side_effect=transcription), \
+                patch.object(self.server, 'find_session', return_value=self.live_session), \
+                patch.object(self.server, 'screen', return_value='Ready'), \
+                patch.object(self.server, 'send_text', side_effect=lambda *_: delivered.set()) as send:
+            try:
+                with self.connect() as connection:
+                    self.start_request(connection, self.voice_path, 'POST', b'recording', True, {})
+                    self.assertTrue(received.wait(2))
+                    send.assert_not_called()
+                    connection.sock.shutdown(socket.SHUT_RDWR)
+            finally:
+                resume.set()
+            self.assertTrue(delivered.wait(3))
+            self.assertEqual(self.send('后台转好的文字', voice_session={'agent': 'pi', 'created': 123}),
+                             (200, {'duplicate': True}))
+            send.assert_called_once_with('demo', '后台转好的文字')
+
+    def test_voice_upload_uses_send_guards_and_preserves_transcript_for_retry(self):
+        self.configure('print(1)')
+        current = [self.live_session | {'created': 124}]
+        with patch.object(voice, 'transcribe', return_value='转好的文字') as transcription, \
+                patch.object(self.server, 'find_session', side_effect=lambda _: current[0]), \
+                patch.object(self.server, 'screen', return_value='❯ 1. Yes\n Esc to cancel') as screen, \
+                patch.object(self.server, 'send_text') as send:
+            self.assertEqual(self.request(b'audio', path=self.voice_path, logged_in=False)[0], 401)
+            self.assertEqual(self.request(b'audio', path=self.voice_path, Origin='https://elsewhere.invalid')[0], 403)
+            self.assertEqual(self.request(b'audio', path=self.voice_path.partition('?')[0])[0], 400)
+            transcription.assert_not_called()
+            self.assertEqual(self.request(b'audio', path=self.voice_path)[1]['code'], 'VOICE_SESSION_CHANGED')
+            current[0] = self.live_session
+            status, result = self.request(b'audio', path=self.voice_path)
+            self.assertEqual((status, result['code'], result['text']), (409, 'VOICE_CHOICE_OPEN', '转好的文字'))
+            send.assert_not_called()
+            screen.return_value = 'Ready'
+            self.assertEqual(self.send(result['text'], voice_session={'agent': 'pi', 'created': 123}), (200, {}))
+            send.assert_called_once_with('demo', '转好的文字')
+            self.assertEqual(transcription.call_count, 2)
 
     def test_auth_origin_length_and_disabled_reject_without_reading(self):
         self.assertEqual(self.request(logged_in=False, **{'Content-Length': '10'})[0], 401)
