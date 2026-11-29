@@ -99,7 +99,7 @@ enable_push() {
   "$python" -m venv "$DATA/web-push-venv"
   "$DATA/web-push-venv/bin/python" -m pip install 'pywebpush==2.3.0' 'keyring==25.7.0'
   launchctl kickstart -k "$DOMAIN/$LABEL"
-  echo "已启用角标支持。请用 HTTPS 从 iPhone 主屏幕打开 Agent Chat，再点「开启角标」。"
+  echo "已启用角标支持。请用 HTTPS 从 iPhone 主屏幕打开 Agent Chat，再点会话列表右上角「···」→「主屏幕角标」。"
 }
 
 case "${1:-status}" in

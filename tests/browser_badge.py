@@ -31,6 +31,7 @@ function unread(keys) { badge = {...badge, revision: badge.revision + 1, count: 
 window.fetch = async (url, options) => {
   const ok = (data) => ({ok: true, status: 200, json: async () => structuredClone(data)});
   if (url === '/api/me') return ok({login: true, password_set: true});
+  if (url === '/api/logout') { writes.push('logout'); return ok({}); }
   if (url === '/api/sessions') return ok({sessions: rows, options: {}, agents: {}, badge});
   if (url === '/api/push') {
     const body = options.body && JSON.parse(options.body);
@@ -56,12 +57,23 @@ async function until(condition, label) {
 window.addEventListener('load', async () => {
   const result = document.body.appendChild(document.createElement('pre')); result.id = 'badge-test';
   try {
-    const button = element('badge-toggle');
+    const button = element('badge-toggle'), menu = element('home-menu'), opener = element('home-menu-open');
+    const on = () => button.getAttribute('aria-checked') === 'true';
+    const shown = (node) => !!node.getClientRects().length;
     await until(() => card('A'), 'list did not load');
+    if (shown(button) || shown(element('logout'))) throw Error('settings took up space in the session list');
+    opener.click();
+    if (!menu.open || !shown(element('logout'))) throw Error('more menu or logout missing');
     if (standalone) {
-      await until(() => !button.hidden, 'enable control missing');
+      await until(() => shown(button), 'enable control missing');
+      if (on()) throw Error('switch unexpectedly enabled');
       button.click();
-      await until(() => button.textContent === '关闭角标' && writes[0] === 'mock Apple endpoint', 'did not opt in');
+      await until(() => on() && element('badge-state').textContent === '已开启' && writes[0] === 'mock Apple endpoint', 'did not opt in');
+      menu.querySelector('form button').click();
+      await until(() => !menu.open, 'menu did not close');
+      opener.click();
+      if (!on()) throw Error('reopening menu lost enabled state');
+      menu.close();
       unread(['A:1', 'B:1']);
       await until(() => applied.at(-1) === 2 && dots() === 2, 'no badge for two replies');
       card('A').click();
@@ -71,9 +83,12 @@ window.addEventListener('load', async () => {
       card('B').click();
       await until(() => applied.at(-1) === 0 && writes.includes('B:1'), 'opening B did not clear');
       element('back').click();
+      opener.click();
       button.click();
-      await until(() => writes.includes('unsubscribe') && button.textContent === '开启角标', 'unsubscribe did not finish');
-    } else if (!button.hidden || applied.length) throw Error('ordinary Safari-style tab displayed badge controls');
+      await until(() => writes.includes('unsubscribe') && !on() && element('badge-state').textContent === '已关闭', 'unsubscribe did not finish');
+    } else if (shown(button) || applied.length) throw Error('ordinary Safari-style tab displayed badge controls');
+    element('logout').click();
+    await until(() => writes.includes('logout') && element('login').classList.contains('on') && !menu.open, 'logout did not close menu and return to login');
     result.textContent = 'PASS';
   } catch (error) { result.textContent = 'FAIL: ' + error.message; }
 });

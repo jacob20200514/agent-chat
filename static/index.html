@@ -44,9 +44,12 @@ header small { display:block; font-size:12px; color:var(--muted); font-weight:40
 .home-actions button { padding-inline:8px; white-space:nowrap; }
 .home-actions [data-font-step] { min-width:36px; }
 #home .muted, #empty { font-size:calc(13px + var(--reading-offset)); }
-#badge-controls:has(button:not([hidden])) { display:flex; gap:8px; align-items:center; padding:8px 12px 0; }
-#badge-toggle { flex:none; min-height:32px; padding:4px 8px; font-size:13px; }
-#badge-status { margin:0; }
+#home-menu-open { min-width:36px; }
+#home-menu > button { width:100%; text-align:left; }
+#badge-toggle:not([hidden]) { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:8px; }
+#badge-toggle[aria-checked="true"] .muted { color:var(--accent); }
+#badge-status { margin:0 0 8px; }
+#badge-status:empty { display:none; }
 #list { flex:1; overflow:auto; overscroll-behavior:contain; padding:12px; display:grid; gap:10px; align-content:start; font-size:calc(16px + var(--reading-offset)); }
 .card { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:12px 14px; display:flex; align-items:center; gap:10px; }
 .card .main { flex:1; min-width:0; }
@@ -132,10 +135,8 @@ body.wide #empty.on { display:flex; margin-left:300px; height:100dvh; align-item
 <section id="home" class="view">
   <header><h1>Agent 会话</h1><div class="home-actions">
     <button type="button" data-font-step="-1" aria-label="字体变小">−</button><button type="button" data-font-step="1" aria-label="字体变大">+</button>
-    <button id="theme-toggle" type="button"></button><button id="create-open" class="primary">新建</button><button id="logout">退出</button>
+    <button id="theme-toggle" type="button"></button><button id="create-open" class="primary">新建</button><button id="home-menu-open" type="button" aria-label="更多" aria-haspopup="dialog" aria-controls="home-menu">···</button>
   </div></header>
-  <div id="badge-controls"><button id="badge-toggle" type="button" hidden>开启角标</button>
-  <p id="badge-status" class="muted" role="status"></p></div>
   <div id="list"></div>
   <p id="home-status" class="muted pad" style="margin:0"></p>
 </section>
@@ -159,6 +160,15 @@ body.wide #empty.on { display:flex; margin-left:300px; height:100dvh; align-item
   </form>
 </section>
 
+<dialog id="home-menu" aria-labelledby="home-menu-title">
+  <h3 id="home-menu-title">更多</h3>
+  <button id="badge-toggle" type="button" role="switch" aria-checked="false" aria-labelledby="badge-label" hidden>
+    <span id="badge-label">主屏幕角标</span><span id="badge-state" class="muted" aria-hidden="true">已关闭</span>
+  </button>
+  <p id="badge-status" class="muted" role="status"></p>
+  <button id="logout" type="button" class="danger">退出登录</button>
+  <form method="dialog" class="row"><button autofocus>关闭</button></form>
+</dialog>
 <dialog id="sheet"><h3 id="sheet-title"></h3><p id="sheet-note" class="muted" style="margin:0"></p><div id="sheet-body"></div><div class="row" id="sheet-actions"></div></dialog>
 <script src="/app.js"></script>
 </body>

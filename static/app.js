@@ -37,7 +37,9 @@ function stopPolling() {
 }
 function show(view) {
   stopPolling();
-  if (view !== state.view && $('sheet').open) $('sheet').close();
+  if (view !== state.view) {
+    for (const id of ['sheet', 'home-menu']) if ($(id).open) $(id).close();
+  }
   if (view !== 'chat') {
     leaveComposer();
     if (view === 'login') { drafts.clear(); voiceJobs.clear(); leaveBadges(); }
@@ -135,9 +137,11 @@ const canBadge = window.isSecureContext && navigator.standalone === true && 'set
 let iconBadge, badgeUnread = new Set(), pushKey, badgeWorker, badgeInit, badgeEpoch = 0;
 const badgeReads = new Map();
 const badgeButton = $('badge-toggle');
+$('home-menu-open').addEventListener('click', () => $('home-menu').showModal());
 function renderBadgeButton() {
   badgeButton.hidden = !pushKey || !badgeWorker;
-  badgeButton.textContent = iconBadge?.enabled ? '关闭角标' : '开启角标';
+  badgeButton.setAttribute('aria-checked', iconBadge?.enabled ? 'true' : 'false');
+  $('badge-state').textContent = iconBadge?.enabled ? '已开启' : '已关闭';
 }
 function syncIconBadge() {
   if (badgeWorker && iconBadge) {
@@ -159,6 +163,7 @@ function leaveBadges() {
   badgeEpoch++;
   iconBadge = pushKey = badgeWorker = badgeInit = null;
   badgeReads.clear();
+  $('badge-status').textContent = '';
   renderBadgeButton();
 }
 function initBadges() {
