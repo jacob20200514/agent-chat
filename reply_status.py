@@ -207,6 +207,15 @@ def codex_worker_pids(pid):
     return [int(p) for p in sorted(parents)]
 
 
+def read_codex_database(path):
+    """Codex keeps its databases in WAL mode but may open one only briefly (0.172 does so with state_5.sqlite).
+    After the last close SQLite removes the -wal/-shm files, and a read-only connection cannot recreate them, so
+    opening fails with "unable to open database file". Without a -wal file every committed row is in the main
+    file, which is then read as an immutable snapshot."""
+    mode = 'mode=ro' if path.with_name(path.name + '-wal').exists() else 'immutable=1'
+    return closing(sqlite3.connect(f'{path.as_uri()}?{mode}', uri=True, timeout=.1))
+
+
 def bound_codex_transcript(root, pid, started):
     """Resolve the CLI's top-level thread from the Codex process's own log records."""
     def database(prefix):
@@ -218,13 +227,13 @@ def bound_codex_transcript(root, pid, started):
         return None, None
     pids = codex_worker_pids(pid)
     process_filter = ' OR '.join('process_uuid GLOB ?' for _ in pids)
-    with closing(sqlite3.connect(logs.as_uri() + '?mode=ro', uri=True, timeout=.1)) as db:
+    with read_codex_database(logs) as db:
         candidates = db.execute(f'''SELECT thread_id FROM logs WHERE ts >= ? AND thread_id IS NOT NULL
           AND ({process_filter}) GROUP BY thread_id ORDER BY max(id) DESC''',
                                 (started, *(f'pid:{p}:*' for p in pids))).fetchall()
     if not candidates:
         return None, None
-    with closing(sqlite3.connect(state.as_uri() + '?mode=ro', uri=True, timeout=.1)) as db:
+    with read_codex_database(state) as db:
         has_originator = any(row[1] == 'originator' for row in db.execute('PRAGMA table_info(threads)'))
         source = "source = 'cli'"
         if has_originator:

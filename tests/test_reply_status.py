@@ -159,6 +159,35 @@ class ReplyStatusTest(unittest.TestCase):
         self.assertEqual(reply_status.native_status('codex', (9, 100), self.home), (None, None))
         self.assertEqual(reply_status.native_status('codex', (99, 101), self.home), (None, None))
 
+    def test_codex_binding_reads_a_wal_database_no_codex_process_holds_open(self):
+        # Codex 0.172 keeps state_5.sqlite in WAL mode but opens it only briefly; after the last close SQLite
+        # removes the -wal/-shm files and a plain read-only connection can no longer open the file.
+        root = self.home / '.codex'
+        root.mkdir()
+        log = root / 'sessions' / f'rollout-{SID}.jsonl'
+        self.journal(log, [dict(type='response_item', payload=dict(type='message', role='assistant', phase='final_answer',
+                                                                   content=text('output_text'))),
+                           dict(type='event_msg', timestamp=STAMP, payload=dict(type='task_complete', turn_id='a',
+                                                                                last_agent_message='reply body'))])
+        for name, schema, rows in [
+                ('logs_2.sqlite', 'logs (id INTEGER PRIMARY KEY, ts INT, process_uuid TEXT, thread_id TEXT)',
+                 [(1, 100, 'pid:99:live', SID)]),
+                ('state_5.sqlite', 'threads (id TEXT PRIMARY KEY, rollout_path TEXT, source TEXT)', [(SID, str(log), 'cli')])]:
+            db = sqlite3.connect(root / name)
+            db.execute('PRAGMA journal_mode=WAL')
+            db.execute(f'CREATE TABLE {schema}')
+            db.executemany(f'INSERT INTO {schema.split()[0]} VALUES ({", ".join("?" * len(rows[0]))})', rows)
+            db.commit()
+            db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+            db.close()
+            # Apple's SQLite keeps the emptied files after close; Codex's own SQLite deletes them.
+            for suffix in ('-wal', '-shm'):
+                (root / f'{name}{suffix}').unlink(missing_ok=True)
+            self.assertEqual((root / name).read_bytes()[18:20], b'\x02\x02')  # still a WAL-mode file
+        self.assertEqual(reply_status.native_status('codex', (99, 100), self.home),
+                         (reply_status.reply_status(f'codex:{SID}', ('a', STAMP, 'reply body')), False))
+        self.assertEqual(sorted(p.name for p in root.glob('*.sqlite*')), ['logs_2.sqlite', 'state_5.sqlite'])
+
     def test_claude_and_codebuddy_are_bound_by_process_registry_not_latest_file(self):
         for agent in ('claude', 'codebuddy'):
             with self.subTest(agent=agent):
