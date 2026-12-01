@@ -16,6 +16,7 @@ import time
 import unittest
 from http.server import ThreadingHTTPServer
 from unittest.mock import patch
+from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import voice_transcription as voice
@@ -116,6 +117,24 @@ class VoiceAPI(unittest.TestCase):
             self.assertEqual(self.send(result['text'], voice_session={'agent': 'pi', 'created': 123}), (200, {}))
             send.assert_called_once_with('demo', '转好的文字')
             self.assertEqual(transcription.call_count, 2)
+
+    def test_attachments_follow_the_transcript_and_stay_for_retry(self):
+        self.configure('print(1)')
+        folder = str(self.server.UPLOADS) + '/20261201/'
+        lines = ['图片：' + folder + '092411-3d7092.png', '文件：' + folder + '092411-3d06bd-季度_发票.pdf']
+        path = self.voice_path + ''.join('&attach=' + quote(line) for line in lines)
+        with patch.object(voice, 'transcribe', return_value='看看这两个') as transcription, \
+                patch.object(self.server, 'find_session', return_value=self.live_session), \
+                patch.object(self.server, 'screen', return_value='❯ 1. Yes\n Esc to cancel') as screen, \
+                patch.object(self.server, 'send_text') as send:
+            for bad in ('文件：/etc/passwd', '文件：' + folder + '../../auth.json', '随便一句话'):
+                self.assertEqual(self.request(b'audio', path=self.voice_path + '&attach=' + quote(bad))[0], 400)
+            transcription.assert_not_called()
+            status, result = self.request(b'audio', path=path)
+            self.assertEqual((status, result['text']), (409, '\n'.join(['看看这两个', *lines])))
+            screen.return_value = 'Ready'
+            self.assertEqual(self.request(b'audio', path=path)[0], 200)
+            send.assert_called_once_with('demo', '\n'.join(['看看这两个', *lines]))
 
     def test_auth_origin_length_and_disabled_reject_without_reading(self):
         self.assertEqual(self.request(logged_in=False, **{'Content-Length': '10'})[0], 401)

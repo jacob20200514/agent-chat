@@ -496,6 +496,8 @@ function finishVoice(job, text, error = false) {
 function commitVoice(job) {
   voice = null;
   job.phase = 'finishing';
+  // The pictures and files waiting above the input go with this message (2026-12-01).
+  job.files = attached.slice();
   voiceJobs.set(job.key, job);
   state.stick = true;
   voiceStatus(job, '转写并发送中… 可以离开此会话。');
@@ -524,6 +526,7 @@ async function deliverVoice(job, path, body) {
   const isCurrent = () => state.view === 'chat' && currentVoice() === job;
   try {
     await api(path, body, isCurrent);
+    dropAttached(job.files);
     finishVoice(job, '已发送。');
   } catch (error) {
     if (!liveVoice(job)) return;
@@ -543,12 +546,24 @@ $('voice-retry').addEventListener('click', () => {
   voiceStatus(job, '正在发送语音文字…');
   deliverVoice(job, job.path + '/send', job.message);
 });
-function uploadVoice(job) {
+async function uploadVoice(job) {
   const blob = new Blob(job.chunks, { type: job.recorder.mimeType || job.type });
   job.chunks.length = 0; job.recorder = null;
   if (!blob.size) return finishVoice(job, '没有收到录音，请重新录制。', true);
+  // Attachments go up first; the Mac adds their lines after the transcript. Without any to upload the
+  // recording leaves at once, as before.
+  if (job.files.some((item) => !item.path)) {
+    try {
+      await uploadFiles(job.files, () => state.view === 'chat' && currentVoice() === job, (text) => voiceStatus(job, text));
+    } catch (error) {
+      return finishVoice(job, error.message + '，语音未发送。', true);
+    }
+    if (!liveVoice(job)) return;
+    voiceStatus(job, '转写并发送中… 可以离开此会话。');
+  }
   // The Mac sends this to the recorded session without another request from the browser.
   const query = new URLSearchParams({ ...job.target, id: job.id });
+  for (const line of fileLines(job.files)) query.append('attach', line);
   deliverVoice(job, job.path + '/voice?' + query, blob);
 }
 mic.addEventListener('click', () => {
@@ -669,6 +684,22 @@ function clearAttached() {
   for (const item of attached) if (item.url) URL.revokeObjectURL(item.url);
   attached = []; renderAttached();
 }
+// Removes the given attachments once their message is sent; the open conversation may have others by then.
+function dropAttached(files = []) {
+  if (!files.some((item) => attached.includes(item))) return;
+  for (const item of files) if (item.url) URL.revokeObjectURL(item.url);
+  attached = attached.filter((item) => !files.includes(item)); renderAttached();
+}
+// Uploads the attachments not on the Mac yet; one uploaded by a send that failed afterwards keeps its path.
+async function uploadFiles(files, isCurrent, progress) {
+  for (const [i, item] of files.entries()) {
+    if (item.path) continue;
+    progress(`上传 ${i + 1}/${files.length}…`);
+    const saved = await api('/api/upload?name=' + encodeURIComponent(item.file.name), item.file, isCurrent);
+    item.path = saved.path; item.image = !!saved.image;
+  }
+}
+const fileLines = (files) => files.map((item) => (item.image ? '图片：' : '文件：') + item.path);
 $('attach').addEventListener('click', () => $('pick').click());
 $('pick').addEventListener('change', () => {
   for (const file of $('pick').files) {
@@ -693,13 +724,7 @@ $('compose').addEventListener('submit', async (event) => {
   sending = true; renderVoice(); state.stick = true;
   try {
     try {
-      // A file already uploaded by a send that failed afterwards keeps its path.
-      for (const [i, item] of files.entries()) {
-        if (item.path) continue;
-        setStatus(`上传 ${i + 1}/${files.length}…`);
-        const saved = await api('/api/upload?name=' + encodeURIComponent(item.file.name), item.file, isCurrent);
-        item.path = saved.path; item.image = !!saved.image;
-      }
+      await uploadFiles(files, isCurrent, (text) => setStatus(text));
     } catch (error) {
       if (isCurrent()) setStatus(error.message, true);
       return;
@@ -707,7 +732,7 @@ $('compose').addEventListener('submit', async (event) => {
     if (!isCurrent()) return;
     if (files.length) {
       const opener = files.every((item) => item.image) ? '请看图片' : '请看文件';
-      text = (text.trim() ? text.trimEnd() : opener) + '\n' + files.map((item) => (item.image ? '图片：' : '文件：') + item.path).join('\n');
+      text = (text.trim() ? text.trimEnd() : opener) + '\n' + fileLines(files).join('\n');
     }
     const sent = await act('send', { text, id }, '发送中…', visit);
     if (sent && isCurrent()) { input.value = ''; input.style.height = 'auto'; clearAttached(); voiceJobs.delete(voiceKey(state.current)); }

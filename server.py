@@ -1598,6 +1598,11 @@ class Handler(BaseHTTPRequestHandler):
             if (not NAME_RE.fullmatch(name) or agent not in AGENTS or not re.fullmatch(r'[0-9]{1,12}', created)
                     or not re.fullmatch(r'[A-Za-z0-9-]{1,80}', message_id)):
                 return self.reply(400, {'error': '录音的目标会话无效。'})
+            # Pictures and files picked for this message, already uploaded: one "图片：/文件：<path>" line each,
+            # added after the transcript, as a text send does (2026-12-01).
+            attach = params.get('attach', [])
+            if not all(re.fullmatch('(图片|文件)：' + re.escape(str(UPLOADS)) + r'/\d{8}/[^/\n]+', line) for line in attach):
+                return self.reply(400, {'error': '附件路径无效，语音未发送。'})
         config = voice_transcription.configuration(DATA)
         if not config:
             return self.reply(503, {'error': '这台 Mac 未配置本地语音转写。'})
@@ -1642,6 +1647,7 @@ class Handler(BaseHTTPRequestHandler):
             voice_lock.release()
         if name is None:
             return self.reply(200, {'text': text})
+        text = '\n'.join([text, *attach])
         # The whole audio is on the Mac now. Deliver before writing a response, even if the
         # browser has suspended the page or gone away. Don't hold the session lock while transcribing.
         message = {'text': text, 'id': message_id, 'voice_session': {'agent': agent, 'created': int(created)}}
