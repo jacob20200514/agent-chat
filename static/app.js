@@ -16,6 +16,7 @@ async function api(path, body, isCurrent = () => true) {
   if (!response.ok) {
     const error = new Error(data.error || '请求失败（' + response.status + '）');
     error.code = data.code;
+    error.status = response.status;
     error.data = data;
     throw error;
   }
@@ -460,12 +461,12 @@ function renderVoice() {
   const held = phase === 'recording' || phase === 'limit';
   holdToTalk.classList.toggle('listening', held);
   holdToTalk.classList.toggle('discard', !!job?.discard);
-  holdToTalk.disabled = sending || ['finishing', 'sending', 'failed'].includes(phase);
-  const label = phase === 'finishing' ? '转写并发送中…' : phase === 'sending' ? '发送中…' : phase === 'failed' ? '语音文字未确认发送'
-    : phase === 'permission' ? '正在开启麦克风…' : held ? (job.discard ? '松开取消' : '松开发送') : '按住说话';
+  holdToTalk.disabled = sending || ['finishing', 'sending', 'retrying', 'failed'].includes(phase);
+  const label = phase === 'finishing' ? '转写并发送中…' : phase === 'sending' ? '发送中…' : phase === 'retrying' ? '自动重试中…'
+    : phase === 'failed' ? '语音文字未确认发送' : phase === 'permission' ? '正在开启麦克风…' : held ? (job.discard ? '松开取消' : '松开发送') : '按住说话';
   if (holdToTalk.textContent !== label) holdToTalk.textContent = label;
   const cancel = $('voice-cancel');
-  cancel.hidden = !voice && phase !== 'failed';
+  cancel.hidden = !voice && !['failed', 'retrying'].includes(phase);
   cancel.textContent = phase === 'failed' ? '关闭' : '取消';
   $('voice-retry').hidden = phase !== 'failed';
   send.disabled = !!(session?.dead || sending || voiceBusy() || voiceMode);
@@ -522,21 +523,40 @@ function releasePress(job) {
     if (job.stopped) uploadVoice(job);
   }
 }
-async function deliverVoice(job, path, body) {
+// On a bad network the reply to a send can be lost, whether or not the Mac got it. Then the recording stays on
+// this page, the Mac is asked about this message id (sent, or still being transcribed), and only when it has
+// neither is the same message sent again; the Mac drops a repeated id, so nothing is typed twice (2026-12-01).
+const VOICE_RETRY_CODES = ['VOICE_UPLOAD_INTERRUPTED', 'VOICE_UPLOAD_TIMEOUT', 'VOICE_BUSY', 'VOICE_UNCONFIRMED'];
+// 502/504 come from Tailscale Serve while the Mac's service is unreachable or restarting.
+const voiceRetryable = (error) => error instanceof TypeError || VOICE_RETRY_CODES.includes(error.code) || [502, 504].includes(error.status);
+const voicePause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+async function deliverVoice(job, send) {
   const isCurrent = () => state.view === 'chat' && currentVoice() === job;
-  try {
-    await api(path, body, isCurrent);
-    dropAttached(job.files);
-    finishVoice(job, '已发送。');
-  } catch (error) {
-    if (!liveVoice(job)) return;
-    const text = error.data?.text;
-    if (typeof text === 'string' && text.trim()) job.message = { text, id: job.id, voice_session: job.target };
-    const detail = error instanceof TypeError ? '语音文字未确认发送，请查看原会话。' : error.message;
-    if (!job.message) return finishVoice(job, detail, true);
-    job.phase = 'failed';
-    if (isCurrent() && sendMenuCodes.includes(error.code)) $('keys').classList.add('on');
-    voiceStatus(job, detail, true);
+  for (let attempt = 0; ; attempt++) {
+    try {
+      if (attempt) {
+        job.phase = 'retrying';
+        voiceStatus(job, `网络不稳，录音保留在本页，正在自动重试（第 ${attempt} 次）。请勿关闭网页。`);
+        await voicePause(Math.min(10000, 2000 * attempt));
+        if (!liveVoice(job)) return;
+        const seen = await api(job.path + '/voice?id=' + encodeURIComponent(job.id), undefined, isCurrent);
+        if (!liveVoice(job)) return;
+        if (!seen.sent && seen.working) { voiceStatus(job, '录音已到 Mac，正在转写…'); continue; }
+        if (!seen.sent) { job.phase = 'sending'; voiceStatus(job, '正在重新发送…'); await send(isCurrent); }
+      } else await send(isCurrent);
+      if (!liveVoice(job)) return;
+      dropAttached(job.files);
+      return finishVoice(job, '已发送。');
+    } catch (error) {
+      if (!liveVoice(job)) return;
+      if (voiceRetryable(error)) continue;
+      const text = error.data?.text;
+      if (typeof text === 'string' && text.trim()) job.message = { text, id: job.id, voice_session: job.target };
+      if (!job.message) return finishVoice(job, error.message, true);
+      job.phase = 'failed';
+      if (isCurrent() && sendMenuCodes.includes(error.code)) $('keys').classList.add('on');
+      return voiceStatus(job, error.message, true);
+    }
   }
 }
 $('voice-retry').addEventListener('click', () => {
@@ -544,27 +564,30 @@ $('voice-retry').addEventListener('click', () => {
   if (job?.phase !== 'failed') return;
   job.phase = 'sending'; state.stick = true;
   voiceStatus(job, '正在发送语音文字…');
-  deliverVoice(job, job.path + '/send', job.message);
+  deliverVoice(job, (isCurrent) => api(job.path + '/send', job.message, isCurrent));
 });
 async function uploadVoice(job) {
   const blob = new Blob(job.chunks, { type: job.recorder.mimeType || job.type });
   job.chunks.length = 0; job.recorder = null;
   if (!blob.size) return finishVoice(job, '没有收到录音，请重新录制。', true);
-  // Attachments go up first; the Mac adds their lines after the transcript. Without any to upload the
-  // recording leaves at once, as before.
-  if (job.files.some((item) => !item.path)) {
-    try {
-      await uploadFiles(job.files, () => state.view === 'chat' && currentVoice() === job, (text) => voiceStatus(job, text));
-    } catch (error) {
-      return finishVoice(job, error.message + '，语音未发送。', true);
+  deliverVoice(job, async (isCurrent) => {
+    // Attachments go up first; the Mac adds their lines after the transcript. Without any to upload the
+    // recording leaves at once, as before. A retry uploads only the ones still without a path.
+    if (job.files.some((item) => !item.path)) {
+      try {
+        await uploadFiles(job.files, isCurrent, (text) => voiceStatus(job, text));
+      } catch (error) {
+        if (!voiceRetryable(error)) error.message += '，语音未发送。';
+        throw error;
+      }
+      if (!liveVoice(job)) return;
+      voiceStatus(job, '转写并发送中… 可以离开此会话。');
     }
-    if (!liveVoice(job)) return;
-    voiceStatus(job, '转写并发送中… 可以离开此会话。');
-  }
-  // The Mac sends this to the recorded session without another request from the browser.
-  const query = new URLSearchParams({ ...job.target, id: job.id });
-  for (const line of fileLines(job.files)) query.append('attach', line);
-  deliverVoice(job, job.path + '/voice?' + query, blob);
+    // The Mac sends this to the recorded session without another request from the browser.
+    const query = new URLSearchParams({ ...job.target, id: job.id });
+    for (const line of fileLines(job.files)) query.append('attach', line);
+    await api(job.path + '/voice?' + query, blob, isCurrent);
+  });
 }
 mic.addEventListener('click', () => {
   if (mic.hidden || sending || !state.current) return;
@@ -653,7 +676,7 @@ holdToTalk.addEventListener('blur', () => {
 });
 $('voice-cancel').addEventListener('click', () => {
   if (voice) finishVoice(voice, '已取消录音。');
-  else if (currentVoice()?.phase === 'failed') { voiceJobs.delete(voiceKey(state.current)); renderVoice(); }
+  else if (['failed', 'retrying'].includes(currentVoice()?.phase)) { voiceJobs.delete(voiceKey(state.current)); renderVoice(); }
 });
 // With a hardware keyboard Enter sends and Ctrl+Enter (or Cmd/Shift+Enter) breaks the line. On a phone the
 // on-screen Enter stays a newline -- there is no Ctrl there -- and the send button sends.

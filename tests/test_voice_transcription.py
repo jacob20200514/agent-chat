@@ -70,9 +70,15 @@ class VoiceAPI(unittest.TestCase):
     live_session = {'name': 'demo', 'agent': 'pi', 'created': 123, 'state': 'unknown', 'dead': False,
                     '_agent_process': (700, 50)}
 
+    def status(self, logged_in=True):
+        return self.request(path='/api/sessions/demo/voice?id=one-recording', method='GET', logged_in=logged_in)
+
     def test_voice_upload_sends_after_browser_disconnects(self):
+        # The page lost the reply here; it asks about the message instead of uploading the recording again.
         self.configure('print(1)')
         received, resume, delivered = threading.Event(), threading.Event(), threading.Event()
+        self.assertEqual(self.status(logged_in=False)[0], 401)
+        self.assertEqual(self.status(), (200, {'sent': False, 'working': False}))
 
         def transcription(data, _):
             received.set()
@@ -90,9 +96,15 @@ class VoiceAPI(unittest.TestCase):
                     self.assertTrue(received.wait(2))
                     send.assert_not_called()
                     connection.sock.shutdown(socket.SHUT_RDWR)
+                    self.assertEqual(self.status(), (200, {'sent': False, 'working': True}))
             finally:
                 resume.set()
             self.assertTrue(delivered.wait(3))
+            for _ in range(100):
+                if self.status()[1] == {'sent': True, 'working': False}:
+                    break
+                time.sleep(0.01)
+            self.assertEqual(self.status(), (200, {'sent': True, 'working': False}))
             self.assertEqual(self.send('后台转好的文字', voice_session={'agent': 'pi', 'created': 123}),
                              (200, {'duplicate': True}))
             send.assert_called_once_with('demo', '后台转好的文字')
@@ -225,9 +237,9 @@ class VoiceAPI(unittest.TestCase):
                 if self.server.voice_lock.locked():
                     break
                 time.sleep(0.005)
-            self.assertEqual(self.request(**{'Content-Length': '10'})[0], 429)
+            self.assertEqual(self.request(**{'Content-Length': '10'})[1]['code'], 'VOICE_BUSY')
             self.assertTrue(self.request(path='/api/me', method='GET')[1]['login'])
-            self.assertEqual(stalled_request.result(timeout=4)[0], 408)
+            self.assertEqual(stalled_request.result(timeout=4), (408, {'code': 'VOICE_UPLOAD_TIMEOUT', 'error': '录音上传超时，请重新录制。'}))
         self.assertFalse(self.server.voice_lock.locked())
 
 

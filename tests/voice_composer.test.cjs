@@ -6,7 +6,7 @@ const test = require('node:test');
 const vm = require('node:vm');
 const code = readFileSync(path.join(__dirname, '../static/app.js'), 'utf8');
 
-function composer(storage = new Map()) {
+function composer(storage = new Map(), network) {
   const element = () => Object.assign(new EventTarget(), {
     classList: {toggle() {}}, style: {setProperty() {}}, value: '', textContent: '',
     querySelectorAll: () => [], getAttribute: () => null, setAttribute() {}, focus() {}, blur() {},
@@ -33,9 +33,11 @@ function composer(storage = new Map()) {
     navigator: {mediaDevices: {getUserMedia: async () => ({getTracks: () => []})}},
     localStorage: {getItem: (key) => storage.get(key), setItem: (key, value) => storage.set(key, value)},
     matchMedia: () => element(), getComputedStyle: () => ({getPropertyValue: () => ''}), innerHeight: 800,
-    fetch: (url) => new Promise((resolve) => {
+    fetch: network || ((url) => new Promise((resolve) => {
       if (url.includes('/voice?')) { sent.push(url); complete = () => resolve({ok: true, json: async () => ({})}); }
-    }),
+    })),
+    // Retry pauses pass at once here.
+    setTimeout: (callback) => setImmediate(callback),
     Event, Blob, URLSearchParams, MediaRecorder, performance, clearTimeout, setInterval, clearInterval,
   });
   const run = (source) => vm.runInContext(source, context);
@@ -96,4 +98,39 @@ test('the last explicit choice survives reload; unavailable voice does not erase
   const reopenedAgain = composer(storage);
   reopenedAgain.open('other');
   assert.deepEqual(reopenedAgain.mode(), textMode);
+});
+
+test('a recording whose reply was lost is sent again only when the Mac does not have it', async () => {
+  const reply = (status, body) => Promise.resolve({ok: status === 200, status, json: async () => body});
+  for (const [answers, expectedUploads] of [
+    // Still being transcribed from the first upload, then delivered: nothing is uploaded again.
+    [[{sent: false, working: true}, {sent: true, working: false}], 1],
+    // Never reached the Mac: the same recording and id go up again.
+    [[{sent: false, working: false}], 2],
+  ]) {
+    const calls = [], uploads = [];
+    const app = composer(new Map(), (url, options) => {
+      calls.push(url);
+      if (url.includes('/voice?agent=')) {
+        uploads.push(options.body);
+        // fetch's network error is the page's own TypeError.
+        return uploads.length === 1 ? Promise.reject(app.run("new TypeError('Load failed')")) : reply(200, {});
+      }
+      if (url.includes('/voice?id=')) return reply(200, answers.shift());
+      return new Promise(() => {});
+    });
+    app.open('agent');
+    app.click('mic');
+    app.key('keydown');
+    await flush();
+    app.key('keyup');
+    for (let i = 0; i < 20 && app.get('voice-status').textContent !== '已发送。'; i++) await flush();
+    assert.equal(app.get('voice-status').textContent, '已发送。');
+    const voiceCalls = calls.filter((url) => url.includes('/voice?'));
+    const id = new URL(voiceCalls[0], 'http://x').searchParams.get('id');
+    assert.ok(voiceCalls.slice(1).every((url) => new URL(url, 'http://x').searchParams.get('id') === id));
+    assert.equal(uploads.length, expectedUploads);
+    assert.ok(uploads.every((body) => body === uploads[0]));
+    assert.equal(answers.length, 0);
+  }
 });

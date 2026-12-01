@@ -13,7 +13,7 @@ const session = (name, agent) => ({name, nickname: name, agent, state: 'idle', c
 const sessions = {A: session('A', 'claude'), B: session('B', 'codex'), Shell: session('Shell', null)};
 let allowed = false, uploads = [], sends = [], releases = 0, requests = 0, pausePermission = false, grant, voiceMenu = false;
 const output = {A: [], B: [], Shell: []};
-let imageUploads = 0;
+let imageUploads = 0, statusChecks = [];
 const response = (data, status = 200) => ({ok: status === 200, status, json: async () => data});
 Object.defineProperty(navigator, 'mediaDevices', {value: {getUserMedia: async () => {
   requests++;
@@ -44,13 +44,20 @@ window.fetch = async (url, options) => {
   if (url.startsWith('/api/upload')) { imageUploads++; return response({path: '/tmp/test.png', image: true}); }
   const [,name,action] = url.match(/^\/api\/sessions\/([^/]+)\/(\w+)/);
   if (action === 'output') return response({session: sessions[name], text: ['Ready', ...output[name]].join('\n\n'), version: String(output[name].length)});
+  if (action === 'voice' && !options?.method) {
+    // The page asks whether a message whose reply was lost reached the Mac.
+    const id = new URL(url, location.href).searchParams.get('id');
+    statusChecks.push(id);
+    return response({sent: sends.some((sent) => sent.id === id), working: false});
+  }
   if (action === 'voice') {
     const query = new URL(url, location.href).searchParams;
     const args = {id: query.get('id'), voice_session: {agent: query.get('agent'), created: Number(query.get('created'))}};
     // Like server.py: the attachment lines follow the transcript.
     const text = (transcript) => [transcript, ...query.getAll('attach')].join('\n');
-    return new Promise(resolve => uploads.push({options, attach: query.getAll('attach'), reply: (data, status = 200) =>
-      resolve(status === 200 ? send(name, {...args, text: text(data.text)}, true) : response(data, status))}));
+    return new Promise((resolve, reject) => uploads.push({options, id: args.id, attach: query.getAll('attach'), reply: (data, status = 200) =>
+      resolve(status === 200 ? send(name, {...args, text: text(data.text)}, true) : response(data, status)),
+      fail: () => reject(new TypeError('Failed to fetch'))}));
   }
   if (action === 'send') return send(name, JSON.parse(options.body));
   throw Error(url);
@@ -164,13 +171,29 @@ window.addEventListener('load', async () => {
     voiceMenu = false; q('voice-retry').click();
     await wait(() => sends.length === 6 && status().includes('已发送'), 'background voice retry failed');
     check(sends[5].id === sends[4].id && sends[5].text === '切到后台后继续转写', 'background retry changed message identity');
+    // The network drops before the reply: the recording stays, the page asks the Mac, and uploads it again.
+    press(); await wait(recording, 'network-loss recording did not start');
+    release(); await wait(() => uploads.length === 6, 'no upload before the network failed');
+    uploads[5].fail();
+    await wait(() => status().includes('自动重试') && !q('voice-cancel').hidden && hold.disabled, 'network failure dropped the recording');
+    await wait(() => uploads.length === 7, 'recording was not uploaded again');
+    check(statusChecks.join() === uploads[5].id && uploads[6].id === uploads[5].id &&
+      uploads[6].options.body === uploads[5].options.body, 'retry did not ask first or changed the recording or its id');
+    uploads[6].reply({text:'网络恢复后补发'});
+    await wait(() => sends.length === 7 && status().includes('已发送'), 'retried recording not sent');
+    // Lost again after the Mac typed it: asking is enough, nothing goes up twice.
+    press(); await wait(recording, 'second network-loss recording did not start');
+    release(); await wait(() => uploads.length === 8, 'no upload before the reply was lost');
+    send('A', {id: uploads[7].id, text: '已到 Mac'}, true); uploads[7].fail();
+    await wait(() => status().includes('已发送'), 'delivered recording not confirmed');
+    check(uploads.length === 8 && sends.length === 8 && statusChecks.length === 2, 'a delivered recording was uploaded again');
     press(); await wait(recording, 'unreleased recording did not start');
     q('back').click(); release();
     await sleep(30);
-    check(uploads.length === 5 && !recording(), 'leaving before release sent a recording');
+    check(uploads.length === 8 && !recording(), 'leaving before release sent a recording');
     open('A');
-    q('mic').click(); q('send').click(); await wait(() => sends.length === 7 && !q('input').value && !q('send').disabled, 'manual send failed');
-    check(sends[6].name === 'A' && sends[6].text === '原草稿，还在编辑' && !sends[6].voice_session, 'incorrect manual send');
+    q('mic').click(); q('send').click(); await wait(() => sends.length === 9 && !q('input').value && !q('send').disabled, 'manual send failed');
+    check(sends[8].name === 'A' && sends[8].text === '原草稿，还在编辑' && !sends[8].voice_session, 'incorrect manual send');
     open('B'); check(q('input').value === 'B 的草稿', 'draft entered the wrong chat');
     open('Shell'); check(q('mic').hidden && !q('send').disabled, 'Shell unexpectedly got a microphone or lost send');
     result.textContent = 'PASS';

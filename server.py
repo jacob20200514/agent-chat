@@ -89,6 +89,9 @@ CURSOR = re.compile(r'^\s*(?:[│|]\s*)?[❯›>]\s*(?:\d+\.\s+)?(\S.*)$')
 state_lock = threading.Lock()
 session_locks = {}
 seen_messages = {}
+# Recordings a /voice request is receiving, transcribing or sending, by (session, message id). When the page loses
+# the reply on a bad network it asks about its message before uploading the recording again (2026-12-01).
+voice_working = {}
 login_failures = {'count': 0, 'until': 0.0}
 voice_lock = threading.Lock()
 badges = None
@@ -1451,6 +1454,12 @@ class Handler(BaseHTTPRequestHandler):
                 if session['agent'] == 'pi':
                     return self.reply(409, {'error': 'Pi 使用终端里的 /model 和 /thinking 菜单'})
                 return self.reply(200, model_options(session))
+            match = re.fullmatch(r'/api/sessions/([^/]+)/voice', path)
+            if match:
+                name, message_id = unquote(match.group(1)), parse_qs(self.path.partition('?')[2]).get('id', [''])[0]
+                with state_lock:
+                    return self.reply(200, {'sent': message_id in seen_messages.get(name, []),
+                                            'working': voice_working.get((name, message_id), 0) > 0})
             match = re.fullmatch(r'/api/sessions/([^/]+)/output', path)
             if match:
                 session = find_session(match.group(1))
@@ -1622,6 +1631,19 @@ class Handler(BaseHTTPRequestHandler):
             attach = params.get('attach', [])
             if not all(re.fullmatch('(图片|文件)：' + re.escape(str(UPLOADS)) + r'/\d{8}/[^/\n]+', line) for line in attach):
                 return self.reply(400, {'error': '附件路径无效，语音未发送。'})
+            working = (name, message_id)
+            with state_lock:
+                voice_working[working] = voice_working.get(working, 0) + 1
+            try:
+                return self.receive_voice(token, name, agent, created, message_id, attach)
+            finally:
+                with state_lock:
+                    voice_working[working] -= 1
+                    if not voice_working[working]:
+                        del voice_working[working]
+        return self.receive_voice(token)
+
+    def receive_voice(self, token, name=None, agent=None, created=None, message_id=None, attach=()):
         config = voice_transcription.configuration(DATA)
         if not config:
             return self.reply(503, {'error': '这台 Mac 未配置本地语音转写。'})
@@ -1634,7 +1656,7 @@ class Handler(BaseHTTPRequestHandler):
         if length > voice_transcription.MAX_BYTES:
             return self.reply(413, {'error': '录音超过 8 MB，请录短一点。'})
         if not voice_lock.acquire(blocking=False):
-            return self.reply(429, {'error': '正在转写另一段录音，请稍后重试。'})
+            return self.reply(429, {'code': 'VOICE_BUSY', 'error': '正在转写另一段录音，请稍后重试。'})
         start = time.monotonic()
         try:
             remaining, data = length, bytearray()
@@ -1645,14 +1667,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.connection.settimeout(left)
                 chunk = self.rfile.read1(min(remaining, 65536))
                 if not chunk:
-                    return self.reply(400, {'error': '录音上传中断，请重新录制。'})
+                    return self.reply(400, {'code': 'VOICE_UPLOAD_INTERRUPTED', 'error': '录音上传中断，请重新录制。'})
                 data.extend(chunk)
                 remaining -= len(chunk)
             self.connection.settimeout(voice_transcription.UPLOAD_TIMEOUT)
             text = voice_transcription.transcribe(data, config)
             print('voice %.2fs ok' % (time.monotonic() - start), flush=True)
         except TimeoutError:
-            return self.reply(408, {'error': '录音上传超时，请重新录制。'})
+            return self.reply(408, {'code': 'VOICE_UPLOAD_TIMEOUT', 'error': '录音上传超时，请重新录制。'})
         except voice_transcription.VoiceError as exc:
             print('voice %.2fs %s' % (time.monotonic() - start, exc.code), flush=True)
             return self.reply(exc.status, {'code': exc.code, 'error': str(exc)})
@@ -1680,7 +1702,7 @@ class Handler(BaseHTTPRequestHandler):
         except KeyError:
             return self.reply(404, {'error': '原会话不存在或已关闭，语音文字未发送。'})
         except Exception:
-            return self.reply(503, {'error': '语音文字未确认发送，请回到原会话查看。'})
+            return self.reply(503, {'code': 'VOICE_UNCONFIRMED', 'error': '语音文字未确认发送，请回到原会话查看。'})
         finally:
             lock.release()
         if status != 200 and result.get('code') != 'VOICE_SESSION_CHANGED':
