@@ -1043,7 +1043,8 @@ def set_model(session, model):
             send_keys(name, 'Enter')
             wait_for(name, changed, after='❯ /model')
     elif agent == 'codex':
-        label_pattern = literal + r'(?: \(current\))?$'
+        # Newer pickers separate the model name and its description with column padding.
+        label_pattern = literal + r'(?: \(current\))?(?=\s{2,}|$)'
         slash(name, '/model')
         wait_for(name, r'Select Model')
         walk_to(name, label, pattern=label_pattern)

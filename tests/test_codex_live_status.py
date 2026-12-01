@@ -185,25 +185,24 @@ class CodexLiveStatus(unittest.TestCase):
     def test_dynamic_model_applies_only_to_the_current_session(self):
         self.raw = pane('GPT-6-Luna', 'low')
         session = dict(self.saved)
-        with patch('model_catalogs.codex_models', return_value=CATALOG), \
-                patch.object(self.server, 'screen', return_value=self.raw), \
-                patch.object(self.server, 'slash') as slash, \
-                patch.object(self.server, 'wait_for'), \
-                patch.object(self.server, 'walk_to') as walk, \
-                patch.object(self.server, 'send_keys') as keys:
-            self.server.set_model(session, 'gpt-6.2-sol')
-        slash.assert_called_once_with('codex-test', '/model')
-        self.assertEqual(walk.call_args_list[0].args, ('codex-test', 'GPT-6.2-Sol'))
-        self.assertEqual(walk.call_args_list[1].args, ('codex-test', 'Low'))
-        self.assertEqual([call.args for call in keys.call_args_list],
-                         [('codex-test', 'Enter'), ('codex-test', 's')])
-
-    def test_model_row_does_not_match_a_similarly_named_variant(self):
-        rows = ['GPT-6.2-Sol-Preview', 'GPT-6.2-Sol (current)   ']
-        with patch.object(self.server, 'cursor_line', side_effect=rows), \
-                patch.object(self.server, 'send_keys') as keys:
-            self.server.walk_to('codex-test', 'GPT-6.2-Sol', pattern=r'GPT-6\.2-Sol(?: \(current\))?$')
-        keys.assert_called_once_with('codex-test', 'Up', pause=0.06)
+        astra = dict(CATALOG[0], model='gpt-6.2-astra', displayName='GPT-6.2-Astra')
+        description = 'Our most capable model for complex coding and professional work.'
+        for row in ('GPT-6.2-Astra (current)   ',
+                    'GPT-6.2-Astra          ' + description,
+                    'GPT-6.2-Astra (current)  ' + description):
+            cursor_rows = ['GPT-6.2-Astra-Preview  Preview model', row,
+                           'Low (default)    Fast responses with lighter reasoning']
+            with self.subTest(row=row), \
+                    patch('model_catalogs.codex_models', return_value=[*CATALOG, astra]), \
+                    patch.object(self.server, 'screen', return_value=self.raw), \
+                    patch.object(self.server, 'slash') as slash, \
+                    patch.object(self.server, 'wait_for'), \
+                    patch.object(self.server, 'cursor_line', side_effect=cursor_rows), \
+                    patch.object(self.server, 'send_keys') as keys:
+                self.server.set_model(session, 'gpt-6.2-astra')
+                slash.assert_called_once_with('codex-test', '/model')
+                self.assertEqual([call.args for call in keys.call_args_list],
+                                 [('codex-test', 'Up'), ('codex-test', 'Enter'), ('codex-test', 's')])
 
     def test_claude_list_and_output_read_live_status(self):
         self.saved.update(agent='claude', agent_label='Claude')
