@@ -36,6 +36,15 @@ class ChoiceMenuTest(unittest.TestCase):
     def test_plain_screen_is_not_a_menu(self):
         self.assertFalse(self.server.choice_menu(PLAIN_PROMPT))
 
+    def test_codex_followup_key_notice_uses_the_current_panel(self):
+        panel = '  › 1. First\n    2. Other\n\n  enter submit   ⌃] skip   ⇧→ main prompt\n'
+        notice = self.server.codex_answer_key_notice
+        self.assertIn('按数字即提交', notice(panel, '1'))
+        self.assertIn('回车已发送', notice(panel, 'Enter'))
+        other = panel.replace('› 1.', '  1.').replace('  2.', '› 2.')
+        self.assertIn('文字输入框', notice(other, 'Enter'))
+        self.assertEqual(notice(other + PLAIN_PROMPT, 'Enter'), '')
+
     def test_slash_command_refused_while_menu_is_open(self):
         sent = []
         self.server.screen = lambda name: MENU

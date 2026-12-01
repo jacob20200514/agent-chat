@@ -384,9 +384,9 @@ async function act(action, body, working, visit = state.visit) {
   for (let attempt = 0; attempt < attempts && isCurrent(); attempt++) {
     setStatus(working || '处理中…');
     try {
-      await api('/api/sessions/' + encodeURIComponent(state.current.name) + '/' + action, body || {}, isCurrent);
+      const result = await api('/api/sessions/' + encodeURIComponent(state.current.name) + '/' + action, body || {}, isCurrent);
       if (!isCurrent()) return false;
-      setStatus(''); return true;
+      setStatus(result.notice || ''); return true;
     } catch (error) {
       if (!isCurrent()) return false;
       setStatus(error.message, true);

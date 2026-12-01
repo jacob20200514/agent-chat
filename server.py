@@ -688,6 +688,17 @@ def choice_menu(text):
     return hint or cursor
 
 
+def codex_answer_key_notice(view, key):
+    lines = [line.strip() for line in view.splitlines() if line.strip()]
+    if not lines or not re.fullmatch(r'enter submit\s+⌃\] skip\s+⇧→ main prompt', lines[-1]):
+        return ''
+    if key != 'Enter':
+        return '预设答案按数字即提交。选 Other 时，请在文字输入框填写后点「发送」。'
+    if len(lines) >= 2 and re.fullmatch(r'› \d+\. Other', lines[-2]):
+        return '选 Other 自填时，请在文字输入框填写答案后点「发送」。'
+    return '回车已发送。若答案显示已排队，Codex 会在当前工具执行完后读取。'
+
+
 def codex_usage_view(text):
     """识别 Codex 当前屏幕的 /usage 菜单或报表，避免把消息发给覆盖对话的界面。"""
     title = re.search(r'(?m)^[ \t]*Usage(?:[ \t]+·[^\n]*)?[ \t]*$', text)
@@ -1520,10 +1531,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(409, {'error': '这个会话正在处理另一次操作，请稍后再试'})
             try:
                 if action == 'key':
-                    if body.get('key') not in KEYS:
+                    key = body.get('key')
+                    if key not in KEYS:
                         return self.reply(400, {'error': 'key not allowed'})
-                    send_keys(name, body['key'], pause=0)
-                    return self.reply(200, {})
+                    notice = ''
+                    if session['agent'] == 'codex' and (key == 'Enter' or key.isdigit()):
+                        notice = codex_answer_key_notice(screen(name), key)
+                    send_keys(name, key, pause=0)
+                    return self.reply(200, {'notice': notice} if notice else {})
                 if session['dead']:
                     return self.reply(409, {'error': '这个会话里的程序已退出'})
                 # Text goes to whatever holds the pane, a bare shell included (2026-11-14). The slash
