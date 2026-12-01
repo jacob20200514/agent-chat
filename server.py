@@ -79,7 +79,7 @@ PANE_WIDTH = 100
 for _agent, _override in json.loads((DATA / 'agents.json').read_text()).items() if (DATA / 'agents.json').exists() else ():
     AGENTS[_agent]['command'] = _override['command']
 SHELLS = {'zsh', 'bash', 'sh', 'fish', 'login', '-zsh', '-bash'}
-KEYS = {'Up', 'Down', 'Left', 'Right', 'Enter', 'Escape', 'Tab', 'BTab', 'C-c', 'BSpace', 'Space',
+KEYS = {'Up', 'Down', 'Left', 'Right', 'S-Left', 'Enter', 'Escape', 'Tab', 'BTab', 'C-c', 'BSpace', 'Space',
         '1', '2', '3', '4', '5', '6', '7', '8', '9', 'y', 'n', 's'}
 NAME_RE = re.compile(r'^[A-Za-z0-9_.@%+=-]{1,80}$')
 BOX_ONLY = re.compile(r'^[\s─━│┃╭╮╰╯┌┐└┘├┤┬┴┼═║▔▁▏▕╌╍]+$')
