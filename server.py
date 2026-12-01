@@ -263,15 +263,18 @@ def list_sessions(only=None):
 def detect_agent(row):
     """What runs in the pane's foreground, from the processes on its tty."""
     try:
-        ps = subprocess.run(['ps', '-o', 'pid=,etime=,command=', '-t', row['tty'].replace('/dev/', '')],
+        ps = subprocess.run(['ps', '-o', 'pid=,etime=,stat=,command=', '-t', row['tty'].replace('/dev/', '')],
                             capture_output=True, text=True, timeout=5).stdout
     except (OSError, subprocess.SubprocessError):
         return None
     for line in ps.splitlines():
-        fields = line.split(None, 2)
-        if len(fields) != 3 or not fields[0].isdigit():
+        fields = line.split(None, 3)
+        if len(fields) != 4 or not fields[0].isdigit():
             continue
-        pid, elapsed, command = fields
+        pid, elapsed, status, command = fields
+        # '+' marks the terminal's foreground process group. Background helpers can also be named codex.
+        if '+' not in status:
+            continue
         words = command.split()
         executable = Path(words[0]).name
         if executable == 'node' and len(words) > 1:

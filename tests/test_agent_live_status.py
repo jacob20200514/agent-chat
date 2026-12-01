@@ -37,6 +37,24 @@ class AgentLiveStatus(unittest.TestCase):
         self.server.update_agent_status(session, self.server.clean(text))
         return session['model'], session['effort']
 
+    def test_card_binds_to_foreground_codex_when_a_background_helper_sorts_first(self):
+        processes = [
+            {'pid': '120', 'etime': '00:30', 'stat': 'S', 'command': '/app/codex app-server --listen stdio'},
+            {'pid': '530', 'etime': '01:00', 'stat': 'S+', 'command': '/bin/codex --no-alt-screen'},
+        ]
+
+        def ps(args, **kwargs):
+            fields = args[args.index('-o') + 1].replace('=', '').split(',')
+            rows = [' '.join(proc[field] for field in fields) for proc in processes]
+            return self.server.subprocess.CompletedProcess(args, 0, '\n'.join(rows), '')
+
+        row = {'tty': '/dev/ttys000'}
+        with patch.object(self.server.subprocess, 'run', side_effect=ps):
+            self.assertEqual(self.server.detect_agent(row), 'codex')
+            self.assertEqual(row['_agent_process'][0], 530)
+            processes.pop()  # Only the background helper remains on this terminal.
+            self.assertIsNone(self.server.detect_agent({'tty': row['tty']}))
+
     def test_claude_current_banner(self):
         self.assertEqual(self.status('claude', CLAUDE), ('opus', 'high'))
 

@@ -82,7 +82,7 @@ class PiAgentTest(unittest.TestCase):
             self.assertEqual((session['preview'], session['preview_at'], session['reply']['id']), ('刚开始的任务', None, None))
 
     def test_recognizes_pi_process_without_saved_session_metadata(self):
-        for command in ('123 01:02 pi   \n', '123 00:00 node /opt/homebrew/bin/pi --tui-mode regular\n'):
+        for command in ('123 01:02 S+ pi   \n', '123 00:00 S+ node /opt/homebrew/bin/pi --tui-mode regular\n'):
             with self.subTest(command=command), patch.object(server.subprocess, 'run', return_value=
                     subprocess.CompletedProcess([], 0, command, '')):
                 self.assertEqual(server.detect_agent({'tty': '/dev/ttys000'}), 'pi')
