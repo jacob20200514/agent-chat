@@ -86,12 +86,15 @@ header small { display:block; font-size:12px; color:var(--muted); font-weight:40
 #voice-row.error { color:var(--danger); }
 #voice-actions { display:flex; gap:6px; flex:none; }
 #voice-row button { min-height:30px; padding:2px 8px; }
-/* Pictures waiting to go with the next message, above the input box. */
+/* Pictures and files waiting to go with the next message, above the input box; a file shows its name. */
 #attached { display:flex; gap:10px; padding:10px 12px 0; overflow-x:auto; border-top:1px solid var(--line); background:var(--panel); }
 #attached[hidden] { display:none; }
 #attached:not([hidden]) + #compose { border-top:0; }
 #attached .thumb { position:relative; flex:none; padding:6px 6px 0 0; }
 #attached img { display:block; width:56px; height:56px; object-fit:cover; border-radius:10px; border:1px solid var(--line); }
+#attached .file { display:flex; align-items:center; gap:6px; max-width:160px; height:56px; padding:0 10px; border-radius:10px; border:1px solid var(--line); font-size:12px; color:var(--muted); }
+#attached .file .ui-icon { flex:none; }
+#attached .file span:last-child { overflow:hidden; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; word-break:break-all; line-height:1.3; }
 #attached button { position:absolute; top:0; right:0; width:22px; height:22px; min-height:0; padding:0; border-radius:50%; font-size:12px; line-height:1; }
 #status { font-size:12px; color:var(--muted); padding:2px 12px; min-height:20px; }
 #status.error { color:var(--danger); }
@@ -152,9 +155,9 @@ body.wide #empty.on { display:flex; margin-left:300px; height:100dvh; align-item
   <div id="voice-row" hidden><span id="voice-status" role="status" aria-live="polite"></span><span id="voice-actions"><button type="button" id="voice-retry" hidden>重试</button><button type="button" id="voice-cancel" hidden>取消</button></span></div>
   <div id="attached" hidden></div>
   <form id="compose">
-    <button type="button" id="attach" aria-label="添加图片" title="添加图片"><span class="ui-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" focusable="false"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5" stroke-width="1.8"></rect><circle cx="9" cy="10" r="1.8" stroke-width="1.8"></circle><path d="M20.5 15.5 16 11l-8.5 8.5" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"></path></svg></span></button>
+    <button type="button" id="attach" aria-label="添加图片或文件" title="添加图片或文件"><span class="ui-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" focusable="false" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m20.5 11.5-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.6-8.6a3.7 3.7 0 0 1 5.2 5.2l-8.6 8.6a1.8 1.8 0 0 1-2.6-2.6l7.9-7.9"></path></svg></span></button>
     <button type="button" id="mic" hidden aria-label="切换到按住说话" title="切换到按住说话"><span class="ui-icon microphone" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" focusable="false" stroke-width="1.8" stroke-linecap="round"><rect x="9" y="3" width="6" height="12" rx="3"></rect><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3M9 22h6"></path></svg></span><span class="ui-icon keyboard" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" focusable="false" stroke-width="1.8" stroke-linecap="round"><rect x="2.5" y="5.5" width="19" height="13" rx="2.5"></rect><path d="M6 10h.1M10 10h.1M14 10h.1M18 10h.1M6 14h.1M9 14h6M18 14h.1"></path></svg></span></button>
-    <input type="file" id="pick" accept="image/*" multiple hidden>
+    <input type="file" id="pick" multiple hidden>
     <textarea id="input" rows="1" placeholder="发消息…" enterkeyhint="enter"></textarea><button class="primary" type="submit" id="send">发送</button>
     <button type="button" id="voice-hold" hidden>按住说话</button>
   </form>

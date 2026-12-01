@@ -41,7 +41,7 @@ function send(name, body, background = false) {
 window.fetch = async (url, options) => {
   if (url === '/api/me') return response({login: true, password_set: true});
   if (url === '/api/sessions') return response({sessions: Object.values(sessions), agents:{}, options:{}, transcription_supported: true});
-  if (url === '/api/upload') { imageUploads++; return response({path: '/tmp/test.png'}); }
+  if (url.startsWith('/api/upload')) { imageUploads++; return response({path: '/tmp/test.png'}); }
   const [,name,action] = url.match(/^\/api\/sessions\/([^/]+)\/(\w+)/);
   if (action === 'output') return response({session: sessions[name], text: ['Ready', ...output[name]].join('\n\n'), version: String(output[name].length)});
   if (action === 'voice') {

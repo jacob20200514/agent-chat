@@ -23,6 +23,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 from functools import lru_cache
 from http import HTTPStatus
 from http.cookies import SimpleCookie
@@ -50,8 +51,9 @@ MIN_PASSWORD = 8
 REMEMBER_SECONDS = 30 * 86400
 SESSION_SECONDS = 12 * 3600
 HISTORY_LINES = 3000
-# Pictures sent from the page are kept here and the message carries their path; the agent opens the file with
-# its own reader. Day folders older than UPLOAD_DAYS are deleted when the next picture comes in (2026-11-27).
+# Pictures and other files sent from the page are kept here and the message carries their path; the agent opens
+# the file with its own tools. Day folders older than UPLOAD_DAYS are deleted when the next upload comes in
+# (pictures 2026-11-27, any file 2026-12-01).
 UPLOADS = DATA / 'uploads'
 UPLOAD_LIMIT = 20 * 1024 * 1024
 UPLOAD_DAYS = 30
@@ -124,7 +126,18 @@ def image_type(data):
     return None
 
 
-def save_upload(data, kind):
+def file_name(name):
+    """The sender's own file name, so the agent sees what the file is (报告.pdf, data.csv). Only letters, digits
+    and . _ - are kept: the name cannot leave the day folder or break the message line."""
+    name = re.sub(r'[^\w.-]+', '_', unicodedata.normalize('NFC', name)).strip('._')
+    stem, dot, ext = name.rpartition('.')
+    if not dot:
+        stem, ext = name, ''
+    return (stem[:60].rstrip('._') or 'file') + dot + ext[:10]
+
+
+def save_upload(data, kind, name=''):
+    """kind is the picture format from image_type, or None for any other file, which keeps its own name."""
     cutoff = time.strftime('%Y%m%d', time.localtime(time.time() - UPLOAD_DAYS * 86400))
     UPLOADS.mkdir(mode=0o700, parents=True, exist_ok=True)
     for folder in UPLOADS.iterdir():
@@ -132,7 +145,8 @@ def save_upload(data, kind):
             shutil.rmtree(folder)
     folder = UPLOADS / time.strftime('%Y%m%d')
     folder.mkdir(mode=0o700, exist_ok=True)
-    path = folder / ('%s-%s.%s' % (time.strftime('%H%M%S'), secrets.token_hex(3), kind))
+    stamp = '%s-%s' % (time.strftime('%H%M%S'), secrets.token_hex(3))
+    path = folder / ('%s.%s' % (stamp, kind) if kind else '%s-%s' % (stamp, file_name(name)))
     with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as file:
         file.write(data)
     return str(path)
@@ -1649,20 +1663,22 @@ class Handler(BaseHTTPRequestHandler):
         return self.reply(status, result)
 
     def upload(self):
-        """A picture's raw bytes in, its saved path out. The body is read only after the login and size checks;
-        a refused one stays unread, so the connection is closed rather than reused."""
+        """A file's raw bytes in (its name in ?name=), its saved path out and whether the agent should view it as a
+        picture. The body is read only after the login and size checks; a refused one stays unread, so the
+        connection is closed rather than reused."""
         length = int(self.headers.get('Content-Length') or 0)
         if not login_valid(self.token()):
             self.close_connection = True
             return self.reply(401, {'error': '请先登录'})
         if length > UPLOAD_LIMIT:
             self.close_connection = True
-            return self.reply(413, {'error': '图片超过 %d MB' % (UPLOAD_LIMIT // 1024 // 1024)})
+            return self.reply(413, {'error': '文件超过 %d MB' % (UPLOAD_LIMIT // 1024 // 1024)})
+        if not length:
+            return self.reply(400, {'error': '文件是空的'})
         data = self.rfile.read(length)
         kind = image_type(data)
-        if not kind:
-            return self.reply(400, {'error': '只支持 PNG、JPG、GIF、WebP 图片'})
-        return self.reply(200, {'path': save_upload(data, kind)})
+        name = parse_qs(self.path.partition('?')[2]).get('name', [''])[0]
+        return self.reply(200, {'path': save_upload(data, kind, name), 'image': bool(kind)})
 
     def logged_in(self, remember_me):
         cookie = COOKIE + '=' + new_login(remember_me) + self.cookie_flags() + ('; Max-Age=%d' % REMEMBER_SECONDS if remember_me else '')

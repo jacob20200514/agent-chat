@@ -1,4 +1,4 @@
-"""Pictures sent from the page: stored under DATA/uploads, path returned, old day folders removed."""
+"""Pictures and files sent from the page: stored under DATA/uploads, path returned, old day folders removed."""
 import http.client
 import importlib
 import json
@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+from urllib.parse import quote
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
@@ -46,8 +47,9 @@ class Upload(unittest.TestCase):
         return response.status, body, response.headers
 
     def test_picture_is_saved_privately_and_its_path_returned(self):
-        status, body, _ = self.post('/api/upload', PNG, self.cookie)
+        status, body, _ = self.post('/api/upload?name=' + quote('截图.png'), PNG, self.cookie)
         self.assertEqual(status, 200)
+        self.assertIs(body['image'], True)
         path = Path(body['path'])
         self.assertEqual(path.parent, self.uploads / time.strftime('%Y%m%d'))
         self.assertRegex(path.name, r'^\d{6}-[0-9a-f]{6}\.png$')
@@ -61,10 +63,33 @@ class Upload(unittest.TestCase):
         self.assertEqual(self.server.image_type(b'GIF89a...'), 'gif')
         self.assertEqual(self.server.image_type(b'RIFF\x10\x00\x00\x00WEBPVP8 '), 'webp')
         self.assertIsNone(self.server.image_type(b'\x00\x00\x00\x18ftypheic'))
-        status, body, _ = self.post('/api/upload', b'#!/bin/sh\necho hi\n', self.cookie)
-        self.assertEqual(status, 400)
-        self.assertIn('PNG', body['error'])
-        self.assertFalse(any(self.uploads.rglob('*')) if self.uploads.exists() else False)
+
+    def test_other_files_keep_their_name_and_are_not_pictures(self):
+        data = b'%PDF-1.7\n...'
+        status, body, _ = self.post('/api/upload?name=' + quote('季度 报告(终版).pdf'), data, self.cookie)
+        self.assertEqual(status, 200)
+        self.assertIs(body['image'], False)
+        path = Path(body['path'])
+        self.assertEqual(path.parent, self.uploads / time.strftime('%Y%m%d'))
+        self.assertRegex(path.name, r'^\d{6}-[0-9a-f]{6}-季度_报告_终版\.pdf$')
+        self.assertEqual(path.read_bytes(), data)
+        self.assertEqual(oct(path.stat().st_mode & 0o777), '0o600')
+        # A HEIC photo is not one the agents view as a picture: it goes as a file, under its own name.
+        status, body, _ = self.post('/api/upload?name=IMG_0001.HEIC', b'\x00\x00\x00\x18ftypheic', self.cookie)
+        self.assertIs(body['image'], False)
+        self.assertTrue(body['path'].endswith('-IMG_0001.HEIC'))
+
+    def test_file_names_cannot_leave_the_day_folder(self):
+        for name, expected in (('../../.ssh/authorized_keys', 'ssh_authorized_keys'), ('', 'file'), ('...', 'file'),
+                               ('a' * 200 + '.tar.gz', 'a' * 60 + '.gz'), ('Résumé.docx', 'Résumé.docx'),
+                               ('noext', 'noext')):
+            self.assertEqual(self.server.file_name(name), expected, name)
+        status, body, _ = self.post('/api/upload?name=' + quote('../../evil.sh'), b'echo hi\n', self.cookie)
+        self.assertEqual(status, 200)
+        self.assertEqual(Path(body['path']).parent, self.uploads / time.strftime('%Y%m%d'))
+        # No name (a page from before files): still saved, as "file".
+        status, body, _ = self.post('/api/upload', b'notes', self.cookie)
+        self.assertTrue(body['path'].endswith('-file'))
 
     def test_refused_before_the_body_is_read(self):
         # Only headers go out: the server must answer without waiting for the body.
@@ -72,6 +97,7 @@ class Upload(unittest.TestCase):
         status, body, _ = self.post('/api/upload', b'', self.cookie, length=self.server.UPLOAD_LIMIT + 1)
         self.assertEqual(status, 413)
         self.assertIn('20 MB', body['error'])
+        self.assertEqual(self.post('/api/upload', b'', self.cookie)[0], 400)
         self.assertFalse(self.uploads.exists())
 
     def test_day_folders_past_the_keep_period_go_with_the_next_picture(self):

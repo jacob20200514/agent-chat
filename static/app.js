@@ -650,54 +650,65 @@ input.addEventListener('keydown', (event) => {
   if (event.ctrlKey || event.metaKey) { input.setRangeText('\n', input.selectionStart, input.selectionEnd, 'end'); input.dispatchEvent(new Event('input')); }
   else $('compose').requestSubmit();
 });
-// Pictures for an agent: each is uploaded to the Mac when the message is sent, and the message ends with one
-// "图片：<path>" line per picture for the agent to open. The picked ones belong to the open conversation.
+// Pictures and files for an agent: each is uploaded to the Mac when the message is sent, and the message ends
+// with one "图片：<path>" or "文件：<path>" line each for the agent to open (the server tells which by content).
+// The picked ones belong to the open conversation.
 const UPLOAD_LIMIT = 20 * 1024 * 1024; // server.py UPLOAD_LIMIT
-let attached = []; // { file, url, path }
-// Polling re-enables the send button every second; a second tap while pictures upload must not send twice.
+// Previewed as a thumbnail: the picture formats server.py image_type takes. Anything else shows its name.
+const PREVIEW_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
+let attached = []; // { file, url (thumbnail, pictures only), path, image }
+// Polling re-enables the send button every second; a second tap while files upload must not send twice.
 let sending = false;
+const fileIcon = '<span class="ui-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" focusable="false" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3.5H7.5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2V8z"></path><path d="M14 3.5V8h4.5"></path></svg></span>';
 function renderAttached() {
-  $('attached').innerHTML = attached.map((item, i) =>
-    `<span class="thumb"><img src="${item.url}" alt=""><button type="button" data-drop="${i}" aria-label="移除这张图片">✕</button></span>`).join('');
+  $('attached').innerHTML = attached.map((item, i) => `<span class="thumb">${item.url ? '<img src="' + item.url + '" alt="">'
+    : `<span class="file" title="${esc(item.file.name)}">${fileIcon}<span>${esc(item.file.name)}</span></span>`}<button type="button" data-drop="${i}" aria-label="移除 ${esc(item.file.name)}">✕</button></span>`).join('');
   $('attached').hidden = !attached.length;
 }
 function clearAttached() {
-  for (const item of attached) URL.revokeObjectURL(item.url);
+  for (const item of attached) if (item.url) URL.revokeObjectURL(item.url);
   attached = []; renderAttached();
 }
 $('attach').addEventListener('click', () => $('pick').click());
 $('pick').addEventListener('change', () => {
   for (const file of $('pick').files) {
-    if (file.size > UPLOAD_LIMIT) setStatus('图片超过 20 MB，没有加入：' + file.name, true);
-    else attached.push({ file, url: URL.createObjectURL(file), path: null });
+    if (file.size > UPLOAD_LIMIT) setStatus('超过 20 MB，没有加入：' + file.name, true);
+    else if (!file.size) setStatus('文件是空的，没有加入：' + file.name, true);
+    else attached.push({ file, url: PREVIEW_TYPES.includes(file.type) ? URL.createObjectURL(file) : null, path: null, image: false });
   }
   $('pick').value = ''; renderAttached();
 });
 $('attached').addEventListener('click', (event) => {
   const button = event.target.closest('[data-drop]'); if (!button) return;
-  URL.revokeObjectURL(attached.splice(Number(button.dataset.drop), 1)[0].url); renderAttached();
+  const [item] = attached.splice(Number(button.dataset.drop), 1);
+  if (item.url) URL.revokeObjectURL(item.url);
+  renderAttached();
 });
 $('compose').addEventListener('submit', async (event) => {
   event.preventDefault();
-  const pictures = attached, visit = state.visit, isCurrent = () => visit === state.visit;
-  let text = input.value; if ((!text.trim() && !pictures.length) || $('send').disabled || sending || voiceBusy() || voiceMode) return;
+  const files = attached, visit = state.visit, isCurrent = () => visit === state.visit;
+  let text = input.value; if ((!text.trim() && !files.length) || $('send').disabled || sending || voiceBusy() || voiceMode) return;
   // One id per message: a retry after a dropped connection cannot type it into the agent twice.
   const id = newMessageId();
   sending = true; renderVoice(); state.stick = true;
   try {
     try {
-      // A picture already uploaded by a send that failed afterwards keeps its path.
-      for (const [i, item] of pictures.entries()) {
+      // A file already uploaded by a send that failed afterwards keeps its path.
+      for (const [i, item] of files.entries()) {
         if (item.path) continue;
-        setStatus(`上传图片 ${i + 1}/${pictures.length}…`);
-        item.path = (await api('/api/upload', item.file, isCurrent)).path;
+        setStatus(`上传 ${i + 1}/${files.length}…`);
+        const saved = await api('/api/upload?name=' + encodeURIComponent(item.file.name), item.file, isCurrent);
+        item.path = saved.path; item.image = !!saved.image;
       }
     } catch (error) {
       if (isCurrent()) setStatus(error.message, true);
       return;
     }
     if (!isCurrent()) return;
-    if (pictures.length) text = (text.trim() ? text.trimEnd() : '请看图片') + '\n' + pictures.map((item) => '图片：' + item.path).join('\n');
+    if (files.length) {
+      const opener = files.every((item) => item.image) ? '请看图片' : '请看文件';
+      text = (text.trim() ? text.trimEnd() : opener) + '\n' + files.map((item) => (item.image ? '图片：' : '文件：') + item.path).join('\n');
+    }
     const sent = await act('send', { text, id }, '发送中…', visit);
     if (sent && isCurrent()) { input.value = ''; input.style.height = 'auto'; clearAttached(); voiceJobs.delete(voiceKey(state.current)); }
   } finally {
