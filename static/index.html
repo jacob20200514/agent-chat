@@ -120,6 +120,20 @@ body.wide .bar button { flex:none; }
 body.wide .bar #kill { margin-left:auto; }
 body.wide #empty.on { display:flex; margin-left:300px; height:100dvh; align-items:center; justify-content:center; }
 #empty { display:none; }
+/* Voice mode in landscape on a touch screen (app.js voiceFull): the conversation fills the screen and only a ball is
+   left, in a column of its own at the right. Holding it records; a tap goes back to the page with the input box. */
+body.voice-full #home.side, body.voice-full #chat > header, body.voice-full #chat > .bar,
+body.voice-full #keys, body.voice-full #attach, body.voice-full #mic { display:none; }
+body.voice-full #chat { margin-left:0; padding-left:env(safe-area-inset-left); padding-right:calc(env(safe-area-inset-right) + 88px); }
+body.voice-full #status:empty { display:none; }
+body.voice-full #compose { position:fixed; right:calc(env(safe-area-inset-right) + 12px); bottom:calc(env(safe-area-inset-bottom) + 12px); padding:0; border:0; background:none; }
+body.voice-full #compose #voice-hold { flex:none; width:64px; height:64px; min-height:0; padding:0; border-radius:50%; font-size:0;
+  display:flex; align-items:center; justify-content:center; box-shadow:0 2px 10px rgba(0,0,0,.25); }
+body.voice-full #voice-hold::before { content:''; width:28px; height:28px; background:currentColor;
+  -webkit-mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round'%3E%3Crect x='9' y='3' width='6' height='12' rx='3'/%3E%3Cpath d='M5 10v2a7 7 0 0 0 14 0v-2M12 19v3M9 22h6'/%3E%3C/svg%3E") center/contain no-repeat;
+  mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round'%3E%3Crect x='9' y='3' width='6' height='12' rx='3'/%3E%3Cpath d='M5 10v2a7 7 0 0 0 14 0v-2M12 19v3M9 22h6'/%3E%3C/svg%3E") center/contain no-repeat; }
+body.voice-full #compose #voice-hold.listening { box-shadow:0 0 0 5px var(--accent); }
+body.voice-full #voice-hold.busy { opacity:.5; }
 </style>
 </head>
 <body>

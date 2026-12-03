@@ -45,6 +45,7 @@ function show(view) {
     leaveComposer();
     if (view === 'login') { drafts.clear(); outputs.clear(); voiceJobs.clear(); leaveBadges(); }
     state.current = null; state.visit++;
+    renderVoice(); // Full-screen voice belongs to the open chat.
   }
   state.view = view;
   for (const name of ['login', 'home', 'chat']) $(name).classList.toggle('on', name === view);
@@ -426,6 +427,12 @@ const voiceKey = (session) => session?.agent ? sessionKey(session) + ':' + sessi
 const currentVoice = () => voice || voiceJobs.get(voiceKey(state.current));
 const liveVoice = (job) => voice === job || voiceJobs.get(job.key) === job;
 const voiceBusy = () => { const job = currentVoice(); return !!job && job.phase !== 'done'; };
+// Voice mode in landscape on a touch screen fills the screen with the conversation and leaves one ball (2026-12-04).
+// Holding the ball still records like the hold button; a tap goes back to the text mode and its input box.
+const landscape = matchMedia('(orientation: landscape) and (pointer: coarse)');
+const BALL_HOLD_MS = 300, BALL_TAP_MOVE = 10;
+let voiceFull = false, ballPress = null;
+landscape.addEventListener('change', () => { if (state.current) renderVoice(); });
 // WebKit advertises Opus/WebM, but its recordings can have broken audio timestamps.
 // Prefer Apple's AAC/MP4 path whenever available; keep WebM for browsers without MP4.
 const recordTypes = ['audio/mp4;codecs=mp4a.40.2', 'audio/mp4', 'audio/webm;codecs=opus', 'audio/webm'];
@@ -458,10 +465,19 @@ function renderVoice() {
   input.hidden = send.hidden = voiceMode;
   holdToTalk.hidden = !voiceMode;
   if (wasVoiceMode && !voiceMode) resizeInput();
+  if (voiceFull !== !!(voiceMode && landscape.matches)) {
+    voiceFull = !voiceFull;
+    const log = $('log'), stick = state.stick;
+    document.body.classList.toggle('voice-full', voiceFull);
+    if (stick) log.scrollTop = log.scrollHeight;
+  }
   const held = phase === 'recording' || phase === 'limit';
   holdToTalk.classList.toggle('listening', held);
   holdToTalk.classList.toggle('discard', !!job?.discard);
-  holdToTalk.disabled = sending || ['finishing', 'sending', 'retrying', 'failed'].includes(phase);
+  const busy = sending || ['finishing', 'sending', 'retrying', 'failed'].includes(phase);
+  // The ball is also the way out of full screen, so it stays tappable while a recording is on its way.
+  holdToTalk.disabled = busy && !voiceFull;
+  holdToTalk.classList.toggle('busy', busy);
   const label = phase === 'finishing' ? '转写并发送中…' : phase === 'sending' ? '发送中…' : phase === 'retrying' ? '自动重试中…'
     : phase === 'failed' ? '语音文字未确认发送' : phase === 'permission' ? '正在开启麦克风…' : held ? (job.discard ? '松开取消' : '松开发送') : '按住说话';
   if (holdToTalk.textContent !== label) holdToTalk.textContent = label;
@@ -589,14 +605,17 @@ async function uploadVoice(job) {
     await api(job.path + '/voice?' + query, blob, isCurrent);
   });
 }
-mic.addEventListener('click', () => {
-  if (mic.hidden || sending || !state.current) return;
-  voicePreferred = !voiceMode;
+function chooseInputMode(useVoice) {
+  voicePreferred = useVoice;
   try { localStorage.setItem('agentChatInputMode', voicePreferred ? 'voice' : 'text'); } catch (_) {}
   if (voicePreferred) input.blur();
   else if (voice) finishVoice(voice, '已取消录音。');
   if (currentVoice()?.phase === 'done') voiceJobs.delete(voiceKey(state.current));
   renderVoice();
+}
+mic.addEventListener('click', () => {
+  if (mic.hidden || sending || !state.current) return;
+  chooseInputMode(!voiceMode);
   if (!voiceMode) input.focus();
 });
 async function startPress(trigger) {
@@ -643,11 +662,35 @@ async function startPress(trigger) {
   }
 }
 holdToTalk.addEventListener('pointerdown', (event) => {
-  if (event.button !== 0 || !event.isPrimary || !voiceMode || voiceBusy() || sending) return;
+  if (event.button !== 0 || !event.isPrimary || !voiceMode) return;
+  if (voiceFull) return pressBall(event);
+  if (voiceBusy() || sending) return;
   if (event.isTrusted) holdToTalk.setPointerCapture(event.pointerId);
   event.preventDefault();
   startPress({ pointerId: event.pointerId, startY: event.clientY });
 });
+// The ball opens the microphone only once it has been held, so a tap never asks for it.
+function pressBall(event) {
+  if (event.isTrusted) holdToTalk.setPointerCapture(event.pointerId);
+  event.preventDefault();
+  clearTimeout(ballPress?.timer);
+  const press = ballPress = { pointerId: event.pointerId, x: event.clientX, y: event.clientY };
+  press.timer = setTimeout(() => {
+    if (ballPress !== press) return;
+    press.held = true;
+    if (voiceFull && !voiceBusy() && !sending) startPress({ pointerId: press.pointerId, startY: press.y });
+  }, BALL_HOLD_MS);
+}
+// A release before the hold time is a tap when the finger stayed put; it leaves full screen for the input box.
+function releaseBall(event) {
+  const press = ballPress;
+  if (press?.pointerId !== event.pointerId) return false;
+  ballPress = null;
+  clearTimeout(press.timer);
+  if (press.held) return false;
+  if (Math.hypot(event.clientX - press.x, event.clientY - press.y) <= BALL_TAP_MOVE) chooseInputMode(false);
+  return true;
+}
 function holding(job) { return ['permission', 'recording', 'limit'].includes(job?.phase); }
 function updateDiscard(event) {
   if (!holding(voice) || voice.trigger.pointerId !== event.pointerId) return false;
@@ -656,8 +699,9 @@ function updateDiscard(event) {
   return true;
 }
 holdToTalk.addEventListener('pointermove', updateDiscard);
-holdToTalk.addEventListener('pointerup', (event) => { if (updateDiscard(event)) releasePress(voice); });
+holdToTalk.addEventListener('pointerup', (event) => { if (!releaseBall(event) && updateDiscard(event)) releasePress(voice); });
 for (const eventName of ['pointercancel', 'lostpointercapture']) holdToTalk.addEventListener(eventName, (event) => {
+  if (ballPress?.pointerId === event.pointerId) { clearTimeout(ballPress.timer); ballPress = null; }
   if (holding(voice) && voice.trigger.pointerId === event.pointerId) finishVoice(voice, '已取消录音。');
 });
 holdToTalk.addEventListener('contextmenu', (event) => event.preventDefault());

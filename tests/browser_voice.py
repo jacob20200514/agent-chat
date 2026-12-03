@@ -62,6 +62,11 @@ window.fetch = async (url, options) => {
   if (action === 'send') return send(name, JSON.parse(options.body));
   throw Error(url);
 };
+// Headless Chrome has a mouse: the phone-in-landscape query is turned on and off by the test.
+const landscapeQuery = Object.assign(new EventTarget(), {matches: false});
+const pageMatchMedia = matchMedia.bind(window);
+window.matchMedia = (query) => query.includes('orientation: landscape') ? landscapeQuery : pageMatchMedia(query);
+function rotate(on) { landscapeQuery.matches = on; landscapeQuery.dispatchEvent(new Event('change')); }
 const q = (id) => document.getElementById(id);
 const check = (condition, error) => { if (!condition) throw Error(error); };
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
@@ -196,6 +201,35 @@ window.addEventListener('load', async () => {
     check(sends[8].name === 'A' && sends[8].text === '原草稿，还在编辑' && !sends[8].voice_session, 'incorrect manual send');
     open('B'); check(q('input').value === 'B 的草稿', 'draft entered the wrong chat');
     open('Shell'); check(q('mic').hidden && !q('send').disabled, 'Shell unexpectedly got a microphone or lost send');
+    // Landscape: voice mode fills the screen with the conversation and leaves only the ball (2026-12-04).
+    open('A'); rotate(true);
+    const full = () => document.body.classList.contains('voice-full');
+    const shown = (id) => q(id).getClientRects().length > 0;
+    check(!full() && shown('input'), 'landscape text mode went full screen');
+    q('mic').click();
+    let ball = hold.getBoundingClientRect(), log = q('log').getBoundingClientRect();
+    check(full() && !shown('input') && !shown('send') && !shown('attach') && !shown('mic') && !shown('keys') &&
+      !shown('home') && !q('chat').querySelector('header').getClientRects().length && !q('chat').querySelector('.bar').getClientRects().length,
+      'full screen left more than the ball');
+    check(ball.width === 64 && ball.height === 64 && ball.right <= innerWidth && ball.bottom <= innerHeight &&
+      log.top === 0 && log.left === 0 && log.right <= ball.left && hold.textContent === '按住说话', 'full screen layout');
+    const asked = requests;
+    press(); await sleep(50); release();
+    check(!full() && shown('input') && hold.hidden && requests === asked && !recording(), 'a tap on the ball did not go back to text or opened the microphone');
+    q('mic').click(); check(full(), 'microphone button did not go full screen again');
+    press(); await wait(recording, 'holding the ball did not record');
+    release(); await wait(() => uploads.length === 9, 'ball recording not uploaded');
+    check(full() && !hold.disabled && hold.classList.contains('busy'), 'ball disabled while sending');
+    press(); await sleep(50); release();
+    check(!full() && shown('input'), 'a tap while sending did not leave full screen');
+    uploads[8].reply({text:'横屏语音'});
+    await wait(() => sends.length === 10 && status().includes('已发送'), 'ball recording not sent after leaving full screen');
+    check(sends[9].name === 'A' && sends[9].text === '横屏语音', 'wrong ball recording send');
+    q('mic').click(); rotate(false);
+    check(!full() && !hold.hidden && hold.getBoundingClientRect().width >= 180 && shown('mic'), 'portrait did not restore the hold button');
+    rotate(true); check(full(), 'turning back to landscape in voice mode did not go full screen');
+    q('back').click(); check(!full(), 'leaving the chat stayed full screen');
+    rotate(false);
     result.textContent = 'PASS';
   } catch (error) { result.textContent = 'FAIL: ' + error.message; }
 });
