@@ -211,13 +211,18 @@ window.addEventListener('load', async () => {
     check(full() && !shown('input') && !shown('send') && !shown('attach') && !shown('mic') && !shown('keys') &&
       !shown('home') && !q('chat').querySelector('header').getClientRects().length && !q('chat').querySelector('.bar').getClientRects().length,
       'full screen left more than the ball');
+    // Edge to edge, the ball floating over the bottom right corner of the text.
     check(ball.width === 64 && ball.height === 64 && ball.right <= innerWidth && ball.bottom <= innerHeight &&
-      log.top === 0 && log.left === 0 && log.right <= ball.left && hold.textContent === '按住说话', 'full screen layout');
+      log.top === 0 && log.left === 0 && log.right === innerWidth && log.bottom === innerHeight && ball.left > log.left &&
+      hold.textContent === '按住说话', 'full screen layout');
     const asked = requests;
     press(); await sleep(50); release();
     check(!full() && shown('input') && hold.hidden && requests === asked && !recording(), 'a tap on the ball did not go back to text or opened the microphone');
     q('mic').click(); check(full(), 'microphone button did not go full screen again');
     press(); await wait(recording, 'holding the ball did not record');
+    const row = q('voice-row').getBoundingClientRect();
+    check(status().includes('录音中') && q('log').getBoundingClientRect().bottom === innerHeight && row.right <= ball.left && row.width > 0,
+      'recording status pushed the conversation up or covered the ball');
     release(); await wait(() => uploads.length === 9, 'ball recording not uploaded');
     check(full() && !hold.disabled && hold.classList.contains('busy'), 'ball disabled while sending');
     press(); await sleep(50); release();
