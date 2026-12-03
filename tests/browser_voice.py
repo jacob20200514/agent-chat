@@ -211,8 +211,8 @@ window.addEventListener('load', async () => {
     check(full() && !shown('input') && !shown('send') && !shown('attach') && !shown('mic') && !shown('keys') &&
       !shown('home') && !q('chat').querySelector('header').getClientRects().length && !q('chat').querySelector('.bar').getClientRects().length,
       'full screen left more than the ball');
-    // Edge to edge, the ball floating over the bottom right corner of the text.
-    check(ball.width === 64 && ball.height === 64 && ball.right <= innerWidth && ball.bottom <= innerHeight &&
+    // Edge to edge, the ball floating over the text at the middle of the right side.
+    check(ball.width === 64 && ball.height === 64 && ball.right <= innerWidth && Math.abs(ball.top + ball.bottom - innerHeight) <= 2 &&
       log.top === 0 && log.left === 0 && log.right === innerWidth && log.bottom === innerHeight && ball.left > log.left &&
       hold.textContent === '按住说话', 'full screen layout');
     const asked = requests;
