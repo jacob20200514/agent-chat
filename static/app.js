@@ -814,7 +814,8 @@ $('compose').addEventListener('submit', async (event) => {
     if (state.current) renderVoice();
   }
 });
-// Phone: a quick swipe to the right over the chat goes back to the session list. Rows that scroll sideways
+// Phone: a quick swipe to the right over the chat goes back to the session list, also in landscape where a large
+// phone is as wide as the side-list layout and in voice full screen (2026-12-04). Rows that scroll sideways
 // and the input box keep their own horizontal gestures; a swipe that selected text is left alone.
 let swipe = null;
 $('chat').addEventListener('touchstart', (event) => {
@@ -822,7 +823,7 @@ $('chat').addEventListener('touchstart', (event) => {
   swipe = event.touches.length === 1 && !event.target.closest('.bar, #keys, #compose') ? { x: touch.clientX, y: touch.clientY, at: Date.now() } : null;
 }, { passive: true });
 $('chat').addEventListener('touchend', (event) => {
-  if (!swipe || wideQuery.matches) return;
+  if (!swipe || (wideQuery.matches && !landscape.matches)) return;
   const touch = event.changedTouches[0], dx = touch.clientX - swipe.x, dy = Math.abs(touch.clientY - swipe.y), quick = Date.now() - swipe.at < 600;
   swipe = null;
   if (dx > 80 && dy < dx / 2 && quick && getSelection().isCollapsed) $('back').click();
