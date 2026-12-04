@@ -217,7 +217,7 @@ window.addEventListener('load', async () => {
     const fontUp = bigger.getBoundingClientRect(), fontDown = smaller.getBoundingClientRect();
     check(rail.position === 'fixed' && rail.left === '0px' && railWidth === 56 &&
       log.top === 0 && log.left === railWidth && log.right === innerWidth && log.bottom === innerHeight &&
-      ball.width === 44 && ball.height === 44 && ball.right <= railWidth && ball.left >= 0 && ball.top === 16 &&
+      ball.width === 44 && ball.height === 44 && ball.right <= railWidth && ball.left >= 0 && ball.top === 40 &&
       hold.textContent === '按住说话', 'full screen layout');
     check(shown('voice-font') && bigger.textContent === '+' && smaller.textContent === '−' && fontDown.bottom === innerHeight - 12 && fontUp.width === ball.width && fontUp.bottom <= fontDown.top &&
       fontUp.top > innerHeight * 2 / 3 && fontUp.right <= railWidth && Math.abs(fontUp.left + fontUp.right - ball.left - ball.right) <= 1 &&
