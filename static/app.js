@@ -427,8 +427,8 @@ const voiceKey = (session) => session?.agent ? sessionKey(session) + ':' + sessi
 const currentVoice = () => voice || voiceJobs.get(voiceKey(state.current));
 const liveVoice = (job) => voice === job || voiceJobs.get(job.key) === job;
 const voiceBusy = () => { const job = currentVoice(); return !!job && job.phase !== 'done'; };
-// Voice mode in landscape on a touch screen fills the screen with the conversation and leaves one ball on the left,
-// with the reading size − and + above it (2026-12-04).
+// Voice mode in landscape on a touch screen fills the screen with the conversation and a button rail on the left:
+// the reading size + and − at its top, one ball at its bottom (2026-12-04).
 // Holding the ball still records like the hold button; a tap goes back to the text mode and its input box.
 const landscape = matchMedia('(orientation: landscape) and (pointer: coarse)');
 const BALL_HOLD_MS = 300, BALL_TAP_MOVE = 10;

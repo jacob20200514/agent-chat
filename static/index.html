@@ -120,28 +120,30 @@ body.wide .bar button { flex:none; }
 body.wide .bar #kill { margin-left:auto; }
 body.wide #empty.on { display:flex; margin-left:300px; height:100dvh; align-items:center; justify-content:center; }
 #empty { display:none; }
-/* Voice mode in landscape on a touch screen (app.js voiceFull): the conversation fills the whole screen, edge to edge
-   like the normal page, and only a ball floats over it at the middle of the left side, clear of a side camera
-   cutout (the safe area), with the reading size − and + stacked above it (the header that holds them is hidden).
-   Holding the ball records; a tap goes back to the page with the input box. The recording status floats beside
-   the ball, so the text never moves (2026-12-04). */
+/* Voice mode in landscape on a touch screen (app.js voiceFull): the bars and the input box fold away and the
+   conversation fills the screen, except a button rail along the very left edge that holds no text: the reading
+   size + and − at its top (the header that holds them is hidden), the voice ball at its bottom. A side camera
+   cutout sits at the middle of that edge in landscape, so buttons at the two ends stay clear of it whichever way
+   the phone is turned (the user's layout, 2026-12-04). Holding the ball records; a tap goes back to the page with
+   the input box. The recording status floats beside the ball, so the text never moves. */
 #voice-font { display:none; }
-body.voice-full { --ball-left:max(12px, env(safe-area-inset-left)); }
+body.voice-full { --rail:76px; }
 body.voice-full #home.side, body.voice-full #chat > header, body.voice-full #chat > .bar,
 body.voice-full #keys, body.voice-full #attach, body.voice-full #mic { display:none; }
-body.voice-full #chat { margin-left:0; }
+body.voice-full #chat { margin-left:0; padding-left:var(--rail); }
+body.voice-full #chat::before { content:''; position:fixed; left:0; top:0; bottom:0; width:var(--rail); background:var(--panel); border-right:1px solid var(--line); }
 body.voice-full #status:empty { display:none; }
-body.voice-full #compose { position:fixed; left:var(--ball-left); top:50%; transform:translateY(-50%); padding:0; border:0; background:none; }
-body.voice-full #voice-font { display:flex; flex-direction:column; gap:8px; position:fixed; left:calc(var(--ball-left) + 10px); bottom:calc(50% + 44px); }
-body.voice-full #voice-font button { width:44px; height:44px; min-height:0; padding:0; border-radius:50%; font-size:22px; line-height:1; box-shadow:0 2px 10px rgba(0,0,0,.25); }
+body.voice-full #compose { position:fixed; left:calc((var(--rail) - 64px) / 2); bottom:max(12px, env(safe-area-inset-bottom)); padding:0; border:0; background:none; }
+body.voice-full #voice-font { display:flex; flex-direction:column; gap:8px; position:fixed; left:calc((var(--rail) - 44px) / 2); top:max(12px, env(safe-area-inset-top)); }
+body.voice-full #voice-font button { width:44px; height:44px; min-height:0; padding:0; border-radius:50%; font-size:22px; line-height:1; }
 body.voice-full #compose #voice-hold { flex:none; width:64px; height:64px; min-height:0; padding:0; border-radius:50%; font-size:0;
-  display:flex; align-items:center; justify-content:center; box-shadow:0 2px 10px rgba(0,0,0,.25); }
+  display:flex; align-items:center; justify-content:center; }
 body.voice-full #voice-hold::before { content:''; width:28px; height:28px; background:currentColor;
   -webkit-mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round'%3E%3Crect x='9' y='3' width='6' height='12' rx='3'/%3E%3Cpath d='M5 10v2a7 7 0 0 0 14 0v-2M12 19v3M9 22h6'/%3E%3C/svg%3E") center/contain no-repeat;
   mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round'%3E%3Crect x='9' y='3' width='6' height='12' rx='3'/%3E%3Cpath d='M5 10v2a7 7 0 0 0 14 0v-2M12 19v3M9 22h6'/%3E%3C/svg%3E") center/contain no-repeat; }
 body.voice-full #compose #voice-hold.listening { box-shadow:0 0 0 5px var(--accent); }
 body.voice-full #compose #voice-hold.busy { opacity:.5; }
-body.voice-full #voice-row { position:fixed; left:calc(var(--ball-left) + 76px); top:50%; transform:translateY(-50%); max-width:calc(100% - 100px);
+body.voice-full #voice-row { position:fixed; left:calc(var(--rail) + 8px); bottom:calc(max(12px, env(safe-area-inset-bottom)) + 32px); transform:translateY(50%); max-width:calc(100% - var(--rail) - 20px);
   padding:4px 6px 4px 12px; border:1px solid var(--line); border-radius:20px; background:var(--panel); box-shadow:0 2px 10px rgba(0,0,0,.25); }
 </style>
 </head>

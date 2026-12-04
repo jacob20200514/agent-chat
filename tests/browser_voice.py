@@ -211,15 +211,17 @@ window.addEventListener('load', async () => {
     check(full() && !shown('input') && !shown('send') && !shown('attach') && !shown('mic') && !shown('keys') &&
       !shown('home') && !q('chat').querySelector('header').getClientRects().length && !q('chat').querySelector('.bar').getClientRects().length,
       'full screen left more than the ball');
-    // Edge to edge, the ball floating over the text at the middle of the left side, − and + stacked above it.
-    check(ball.width === 64 && ball.height === 64 && ball.left >= 12 && ball.right < innerWidth / 2 && Math.abs(ball.top + ball.bottom - innerHeight) <= 2 &&
-      log.top === 0 && log.left === 0 && log.right === innerWidth && log.bottom === innerHeight &&
-      hold.textContent === '按住说话', 'full screen layout');
+    // A text-free rail on the very left edge: + and − at its top, the ball at its bottom; the conversation fills the rest.
+    const rail = getComputedStyle(q('chat'), '::before'), railWidth = parseFloat(rail.width);
     const [bigger, smaller] = q('voice-font').querySelectorAll('button');
     const fontUp = bigger.getBoundingClientRect(), fontDown = smaller.getBoundingClientRect();
-    check(shown('voice-font') && bigger.textContent === '+' && smaller.textContent === '−' && fontUp.bottom <= fontDown.top && fontDown.bottom < ball.top &&
-      Math.abs(fontUp.left + fontUp.right - ball.left - ball.right) <= 1 && Math.abs(fontDown.left + fontDown.right - ball.left - ball.right) <= 1,
-      'font buttons not stacked above the ball');
+    check(rail.position === 'fixed' && rail.left === '0px' && railWidth >= 70 && railWidth <= 80 &&
+      log.top === 0 && log.left === railWidth && log.right === innerWidth && log.bottom === innerHeight &&
+      ball.width === 64 && ball.height === 64 && ball.right <= railWidth && ball.left >= 0 && ball.bottom === innerHeight - 12 &&
+      hold.textContent === '按住说话', 'full screen layout');
+    check(shown('voice-font') && bigger.textContent === '+' && smaller.textContent === '−' && fontUp.top === 12 && fontUp.bottom <= fontDown.top &&
+      fontDown.bottom < innerHeight / 3 && fontUp.right <= railWidth && Math.abs(fontUp.left + fontUp.right - ball.left - ball.right) <= 1 &&
+      Math.abs(fontDown.left + fontDown.right - ball.left - ball.right) <= 1, 'font buttons not at the top of the rail');
     const size = () => getComputedStyle(document.documentElement).getPropertyValue('--reading-size');
     const before = size(); bigger.click(); const larger = size(); smaller.click();
     check(larger !== before && size() === before && full(), 'font buttons above the ball did not change the reading size');
