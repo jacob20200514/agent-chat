@@ -205,23 +205,31 @@ window.addEventListener('load', async () => {
     open('A'); rotate(true);
     const full = () => document.body.classList.contains('voice-full');
     const shown = (id) => q(id).getClientRects().length > 0;
-    check(!full() && shown('input'), 'landscape text mode went full screen');
+    check(!full() && shown('input') && !shown('voice-font'), 'landscape text mode went full screen');
     q('mic').click();
     let ball = hold.getBoundingClientRect(), log = q('log').getBoundingClientRect();
     check(full() && !shown('input') && !shown('send') && !shown('attach') && !shown('mic') && !shown('keys') &&
       !shown('home') && !q('chat').querySelector('header').getClientRects().length && !q('chat').querySelector('.bar').getClientRects().length,
       'full screen left more than the ball');
-    // Edge to edge, the ball floating over the text at the middle of the right side.
-    check(ball.width === 64 && ball.height === 64 && ball.right <= innerWidth && Math.abs(ball.top + ball.bottom - innerHeight) <= 2 &&
-      log.top === 0 && log.left === 0 && log.right === innerWidth && log.bottom === innerHeight && ball.left > log.left &&
+    // Edge to edge, the ball floating over the text at the middle of the left side, − and + stacked above it.
+    check(ball.width === 64 && ball.height === 64 && ball.left >= 12 && ball.right < innerWidth / 2 && Math.abs(ball.top + ball.bottom - innerHeight) <= 2 &&
+      log.top === 0 && log.left === 0 && log.right === innerWidth && log.bottom === innerHeight &&
       hold.textContent === '按住说话', 'full screen layout');
+    const [bigger, smaller] = q('voice-font').querySelectorAll('button');
+    const fontUp = bigger.getBoundingClientRect(), fontDown = smaller.getBoundingClientRect();
+    check(shown('voice-font') && bigger.textContent === '+' && smaller.textContent === '−' && fontUp.bottom <= fontDown.top && fontDown.bottom < ball.top &&
+      Math.abs(fontUp.left + fontUp.right - ball.left - ball.right) <= 1 && Math.abs(fontDown.left + fontDown.right - ball.left - ball.right) <= 1,
+      'font buttons not stacked above the ball');
+    const size = () => getComputedStyle(document.documentElement).getPropertyValue('--reading-size');
+    const before = size(); bigger.click(); const larger = size(); smaller.click();
+    check(larger !== before && size() === before && full(), 'font buttons above the ball did not change the reading size');
     const asked = requests;
     press(); await sleep(50); release();
     check(!full() && shown('input') && hold.hidden && requests === asked && !recording(), 'a tap on the ball did not go back to text or opened the microphone');
     q('mic').click(); check(full(), 'microphone button did not go full screen again');
     press(); await wait(recording, 'holding the ball did not record');
     const row = q('voice-row').getBoundingClientRect();
-    check(status().includes('录音中') && q('log').getBoundingClientRect().bottom === innerHeight && row.right <= ball.left && row.width > 0,
+    check(status().includes('录音中') && q('log').getBoundingClientRect().bottom === innerHeight && row.left >= ball.right && row.width > 0,
       'recording status pushed the conversation up or covered the ball');
     release(); await wait(() => uploads.length === 9, 'ball recording not uploaded');
     check(full() && !hold.disabled && hold.classList.contains('busy'), 'ball disabled while sending');
@@ -231,7 +239,7 @@ window.addEventListener('load', async () => {
     await wait(() => sends.length === 10 && status().includes('已发送'), 'ball recording not sent after leaving full screen');
     check(sends[9].name === 'A' && sends[9].text === '横屏语音', 'wrong ball recording send');
     q('mic').click(); rotate(false);
-    check(!full() && !hold.hidden && hold.getBoundingClientRect().width >= 180 && shown('mic'), 'portrait did not restore the hold button');
+    check(!full() && !hold.hidden && hold.getBoundingClientRect().width >= 180 && shown('mic') && !shown('voice-font'), 'portrait did not restore the hold button');
     rotate(true); check(full(), 'turning back to landscape in voice mode did not go full screen');
     q('back').click(); check(!full(), 'leaving the chat stayed full screen');
     rotate(false);
