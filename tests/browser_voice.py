@@ -215,11 +215,11 @@ window.addEventListener('load', async () => {
     const rail = getComputedStyle(q('chat'), '::before'), railWidth = parseFloat(rail.width);
     const [bigger, smaller] = q('voice-font').querySelectorAll('button');
     const fontUp = bigger.getBoundingClientRect(), fontDown = smaller.getBoundingClientRect();
-    check(rail.position === 'fixed' && rail.left === '0px' && railWidth >= 70 && railWidth <= 80 &&
+    check(rail.position === 'fixed' && rail.left === '0px' && railWidth === 56 &&
       log.top === 0 && log.left === railWidth && log.right === innerWidth && log.bottom === innerHeight &&
-      ball.width === 64 && ball.height === 64 && ball.right <= railWidth && ball.left >= 0 && ball.bottom === innerHeight - 12 &&
+      ball.width === 44 && ball.height === 44 && ball.right <= railWidth && ball.left >= 0 && ball.bottom === innerHeight - 12 &&
       hold.textContent === '按住说话', 'full screen layout');
-    check(shown('voice-font') && bigger.textContent === '+' && smaller.textContent === '−' && fontUp.top === 12 && fontUp.bottom <= fontDown.top &&
+    check(shown('voice-font') && bigger.textContent === '+' && smaller.textContent === '−' && fontUp.top === 16 && fontUp.width === ball.width && fontUp.bottom <= fontDown.top &&
       fontDown.bottom < innerHeight / 3 && fontUp.right <= railWidth && Math.abs(fontUp.left + fontUp.right - ball.left - ball.right) <= 1 &&
       Math.abs(fontDown.left + fontDown.right - ball.left - ball.right) <= 1, 'font buttons not at the top of the rail');
     const size = () => getComputedStyle(document.documentElement).getPropertyValue('--reading-size');
