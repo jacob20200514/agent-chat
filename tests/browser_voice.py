@@ -211,24 +211,33 @@ window.addEventListener('load', async () => {
     check(full() && !shown('input') && !shown('send') && !shown('attach') && !shown('mic') && !shown('keys') &&
       !shown('home') && !q('chat').querySelector('header').getClientRects().length && !q('chat').querySelector('.bar').getClientRects().length,
       'full screen left more than the ball');
-    // A text-free rail on the very left edge: + and − at its top, the ball at its bottom; the conversation fills the rest.
+    // A text-free rail on the very left edge: the ball at its top, + and − at its bottom; the conversation fills the rest.
     const rail = getComputedStyle(q('chat'), '::before'), railWidth = parseFloat(rail.width);
     const [bigger, smaller] = q('voice-font').querySelectorAll('button');
     const fontUp = bigger.getBoundingClientRect(), fontDown = smaller.getBoundingClientRect();
     check(rail.position === 'fixed' && rail.left === '0px' && railWidth === 56 &&
       log.top === 0 && log.left === railWidth && log.right === innerWidth && log.bottom === innerHeight &&
-      ball.width === 44 && ball.height === 44 && ball.right <= railWidth && ball.left >= 0 && ball.bottom === innerHeight - 12 &&
+      ball.width === 44 && ball.height === 44 && ball.right <= railWidth && ball.left >= 0 && ball.top === 16 &&
       hold.textContent === '按住说话', 'full screen layout');
-    check(shown('voice-font') && bigger.textContent === '+' && smaller.textContent === '−' && fontUp.top === 16 && fontUp.width === ball.width && fontUp.bottom <= fontDown.top &&
-      fontDown.bottom < innerHeight / 3 && fontUp.right <= railWidth && Math.abs(fontUp.left + fontUp.right - ball.left - ball.right) <= 1 &&
-      Math.abs(fontDown.left + fontDown.right - ball.left - ball.right) <= 1, 'font buttons not at the top of the rail');
+    check(shown('voice-font') && bigger.textContent === '+' && smaller.textContent === '−' && fontDown.bottom === innerHeight - 12 && fontUp.width === ball.width && fontUp.bottom <= fontDown.top &&
+      fontUp.top > innerHeight * 2 / 3 && fontUp.right <= railWidth && Math.abs(fontUp.left + fontUp.right - ball.left - ball.right) <= 1 &&
+      Math.abs(fontDown.left + fontDown.right - ball.left - ball.right) <= 1, 'font buttons not at the bottom of the rail');
     const size = () => getComputedStyle(document.documentElement).getPropertyValue('--reading-size');
     const before = size(); bigger.click(); const larger = size(); smaller.click();
-    check(larger !== before && size() === before && full(), 'font buttons above the ball did not change the reading size');
+    check(larger !== before && size() === before && full(), 'font buttons below the ball did not change the reading size');
     const asked = requests;
     press(); await sleep(50); release();
     check(!full() && shown('input') && hold.hidden && requests === asked && !recording(), 'a tap on the ball did not go back to text or opened the microphone');
     q('mic').click(); check(full(), 'microphone button did not go full screen again');
+    // The ball is at the top edge: only a long slide down cancels; a short roll of the thumb or a slide up does not.
+    press(); await wait(recording, 'holding the ball did not record');
+    const calm = getComputedStyle(hold).color, freed = releases;
+    check(status().includes('下滑取消'), 'landscape recording did not say to slide down to cancel');
+    pointer('pointermove', 160 + 119); check(!hold.classList.contains('discard'), 'a short slide down cancelled');
+    pointer('pointermove', 0); check(!hold.classList.contains('discard'), 'a slide up cancelled in landscape');
+    pointer('pointermove', 160 + 121); check(hold.classList.contains('discard') && getComputedStyle(hold).color !== calm, 'a long slide down was not shown as cancelling');
+    pointer('pointerup', 160 + 121); await sleep(30);
+    check(releases === freed + 1 && uploads.length === 8 && status().includes('已取消') && full(), 'sliding down did not cancel the ball recording');
     press(); await wait(recording, 'holding the ball did not record');
     const row = q('voice-row').getBoundingClientRect();
     check(status().includes('录音中') && q('log').getBoundingClientRect().bottom === innerHeight && row.left >= ball.right && row.width > 0,

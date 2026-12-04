@@ -428,10 +428,12 @@ const currentVoice = () => voice || voiceJobs.get(voiceKey(state.current));
 const liveVoice = (job) => voice === job || voiceJobs.get(job.key) === job;
 const voiceBusy = () => { const job = currentVoice(); return !!job && job.phase !== 'done'; };
 // Voice mode in landscape on a touch screen fills the screen with the conversation and a button rail on the left:
-// the reading size + and − at its top, one ball at its bottom (2026-12-04).
+// one ball at its top, the reading size + and − at its bottom (2026-12-04).
 // Holding the ball still records like the hold button; a tap goes back to the text mode and its input box.
+// The ball sits at the top edge, so a recording is cancelled by sliding down, away from that edge, and only after a
+// long slide: a short roll of the thumb in landscape kept cancelling with the hold button's 64px (2026-12-04).
 const landscape = matchMedia('(orientation: landscape) and (pointer: coarse)');
-const BALL_HOLD_MS = 300, BALL_TAP_MOVE = 10;
+const BALL_HOLD_MS = 300, BALL_TAP_MOVE = 10, BALL_CANCEL_DROP = 120, HOLD_CANCEL_RISE = 64;
 let voiceFull = false, ballPress = null;
 landscape.addEventListener('change', () => { if (state.current) renderVoice(); });
 // WebKit advertises Opus/WebM, but its recordings can have broken audio timestamps.
@@ -650,7 +652,7 @@ async function startPress(trigger) {
     job.recorder.start(1000);
     job.phase = 'recording';
     const start = performance.now();
-    const instruction = trigger.pointerId === undefined ? '' : ' · 上滑取消';
+    const instruction = trigger.pointerId === undefined ? '' : trigger.down ? ' · 下滑取消' : ' · 上滑取消';
     voiceStatus(job, '录音中 0 秒' + instruction);
     job.timer = setInterval(() => {
       const elapsed = (performance.now() - start) / 1000;
@@ -679,7 +681,7 @@ function pressBall(event) {
   press.timer = setTimeout(() => {
     if (ballPress !== press) return;
     press.held = true;
-    if (voiceFull && !voiceBusy() && !sending) startPress({ pointerId: press.pointerId, startY: press.y });
+    if (voiceFull && !voiceBusy() && !sending) startPress({ pointerId: press.pointerId, startY: press.y, down: true });
   }, BALL_HOLD_MS);
 }
 // A release before the hold time is a tap when the finger stayed put; it leaves full screen for the input box.
@@ -695,7 +697,8 @@ function releaseBall(event) {
 function holding(job) { return ['permission', 'recording', 'limit'].includes(job?.phase); }
 function updateDiscard(event) {
   if (!holding(voice) || voice.trigger.pointerId !== event.pointerId) return false;
-  const discard = event.clientY < voice.trigger.startY - 64;
+  const { startY, down } = voice.trigger;
+  const discard = down ? event.clientY > startY + BALL_CANCEL_DROP : event.clientY < startY - HOLD_CANCEL_RISE;
   if (voice.discard !== discard) { voice.discard = discard; renderVoice(); }
   return true;
 }
