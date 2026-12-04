@@ -73,9 +73,15 @@ header small { display:block; font-size:12px; color:var(--muted); font-weight:40
 #keys { display:none; gap:6px; padding:6px 12px; overflow-x:auto; border-top:1px solid var(--line); }
 #keys.on { display:flex; }
 #keys button { flex:none; white-space:nowrap; min-width:48px; padding:4px 8px; min-height:36px; }
-/* Half the bottom safe area is enough to keep the buttons just above the home indicator bar; the full inset left a
-   wide empty strip under the input on the user's iPhone (2026-12-04). */
 #compose { display:flex; gap:8px; padding:8px 12px max(8px, env(safe-area-inset-bottom) / 2); border-top:1px solid var(--line); background:var(--panel); align-items:flex-end; }
+@media (orientation: portrait) and (pointer: coarse) {
+  /* Leave only a little room for the iPhone home indicator, not the whole bottom inset. */
+  #compose { padding-bottom:max(6px, calc(env(safe-area-inset-bottom) - 22px)); }
+}
+@media (display-mode: standalone) and (orientation: portrait) and (pointer: coarse) {
+  /* Anchor both edges to the standalone viewport instead of leaving a strip when 100dvh is short. */
+  #chat { position:fixed; inset:0; height:auto; }
+}
 #compose button { white-space:nowrap; flex:none; }
 #compose textarea { resize:none; min-width:0; max-height:40vh; min-height:44px; }
 #mic .keyboard, #mic.voice-mode .microphone { display:none; }

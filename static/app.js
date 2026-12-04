@@ -235,10 +235,11 @@ function openCard(card) {
   const seen = outputs.get(sessionKey(session));
   state.text = seen?.text ?? null; state.version = seen?.version ?? null; state.drawn = false; state.stick = true; state.failures = 0;
   clearAttached();
-  // The poll that starts here asks only for what changed since this session's last copy, and the conversation
-  // shows once that has come: the old copy on screen first looked like nothing new had arrived (2026-12-04).
   $('log').innerHTML = ''; setStatus(''); renderHeader(); show('chat');
   if (!input.hidden) resizeInput();
+  // Only wait when the card already says there's a new reply. Otherwise reopen the last copy immediately
+  // and let the poll check for changes in the background, including after turning the phone (2026-12-04).
+  if (seen && !hasUnread(session)) { state.drawn = true; renderLog(seen.text); }
   for (const el of $('list').querySelectorAll('.card')) el.classList.toggle('current', el === card);
 }
 $('list').addEventListener('click', (event) => { const card = event.target.closest('.card'); if (card) openCard(card); });
@@ -336,8 +337,8 @@ function setStatus(text, error = false) { $('status').textContent = text || ''; 
 // Away from home the Mac is reached over a slow link, so the server sends as little as it can (server.py
 // output_reply): with nothing on the page yet, the end of the pane first and the full scrollback on the next
 // poll; afterwards only what changed since the copy the page holds. Each session's last copy stays in memory
-// for this visit (never in storage), so reopening it asks only for what changed; it shows on screen at once
-// only when the Mac cannot be reached.
+// for this visit (never in storage), so reopening it asks only for what changed, without making the user
+// wait if the card has no unread reply.
 const outputs = new Map();
 function outputPath(name, version, first) {
   return '/api/sessions/' + encodeURIComponent(name) + '/output' + (version ? '?have=' + version : first ? '?first=1' : '');

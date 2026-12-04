@@ -329,8 +329,7 @@ async function run() {
     'user bubbles are split wrongly: ' + JSON.stringify(bubbles));
 
   // Over a slow link a chat opens with the end of its pane, then the full scrollback; afterwards polls bring
-  // only what changed, and reopening the chat asks for what changed since its last copy and shows the result,
-  // never the stale copy first (2026-12-04).
+  // only what changed. Reopening checks in the background unless the list already knows there is a new reply.
   if (!document.body.classList.contains('wide')) document.querySelector('#back').click();
   rows.D = {name: 'D', nickname: '长会话', agent: 'claude', agent_label: 'Claude', created: 4, state: 'busy'};
   output.D = ['d1', '旧的开头\n中间\n结尾'];
@@ -347,25 +346,34 @@ async function run() {
   patches.D = {d1: ['d2', {drop: 1, keep: 2, tail: ['新的结尾']}]};
   output.D = ['d2', '中间\n结尾\n新的结尾'];
   await until(() => logText() === output.D[1], 'a patch was not applied to the copy on the page: ' + logText());
-  if (!document.body.classList.contains('wide')) document.querySelector('#back').click();
+  document.querySelector('#back').click();
   patches.D.d2 = ['d3', {drop: 0, keep: 3, tail: ['再一行']}];
   output.D = ['d3', '中间\n结尾\n新的结尾\n再一行'];
+  rows.D.reply = {scope: 'D', id: 'new', at: Date.now()};
+  await until(() => dot('D'), 'the new reply on D did not get an unread dot');
   pending = defer('D');
   open('D');
   await until(() => pending.release, 'reopening D did not poll');
   check(pending.call.since === 'd2' && logText() === '', 'reopened D showed its stale copy before the answer: ' + logText());
   pending.release({session: rows.D, version: 'd3', patch: patches.D.d2[1]});
   await until(() => logText() === output.D[1], 'the reopened chat did not apply its patch');
-  // Nothing changed since the last copy: the answer carries no text, and the copy is shown as it is.
+  // The already-read conversation is visible even on a slow link. An unchanged response does not redraw it.
   if (!document.body.classList.contains('wide')) document.querySelector('#back').click();
+  await until(() => !dot('D'), 'the viewed reply still has an unread dot');
   pending = defer('D');
   open('D');
   await until(() => pending.release, 'reopening unchanged D did not poll');
-  check(pending.call.since === 'd3' && logText() === '', 'reopened unchanged D showed its copy before the answer');
+  check(pending.call.since === 'd3' && logText() === output.D[1], 'reopened unchanged D waited for the answer');
+  const blockOnReopen = document.querySelector('#log .block');
+  const next = defer('D');
   pending.release({session: rows.D, version: 'd3'});
-  await until(() => logText() === output.D[1], 'unchanged D was not shown after its answer');
-  // The Mac cannot be reached: the last copy is shown with the reconnecting status.
-  if (!document.body.classList.contains('wide')) document.querySelector('#back').click();
+  await until(() => next.release, 'polling stopped after the unchanged response');
+  check(logText() === output.D[1] && document.querySelector('#log .block') === blockOnReopen, 'the unchanged response redrew the conversation');
+  next.release({session: rows.D, version: 'd3'});
+  // A reply is known to be newer, but the Mac cannot be reached: fall back to the last copy with a warning.
+  document.querySelector('#back').click();
+  rows.D.reply = {scope: 'D', id: 'new-offline', at: Date.now()};
+  await until(() => dot('D'), 'the next reply on D did not get an unread dot');
   pending = defer('D');
   open('D');
   await until(() => pending.release, 'reopening D offline did not poll');

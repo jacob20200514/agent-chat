@@ -251,7 +251,10 @@ window.addEventListener('load', async () => {
     check(sends[9].name === 'A' && sends[9].text === '横屏语音', 'wrong ball recording send');
     q('mic').click(); rotate(false);
     check(!full() && !hold.hidden && hold.getBoundingClientRect().width >= 180 && shown('mic') && !shown('voice-font'), 'portrait did not restore the hold button');
-    rotate(true); check(full(), 'turning back to landscape in voice mode did not go full screen');
+    await wait(() => q('log').firstElementChild, 'portrait conversation was not drawn');
+    const portraitBlock = q('log').firstElementChild, portraitText = q('log').textContent;
+    rotate(true);
+    check(full() && q('log').firstElementChild === portraitBlock, 'turning to landscape replaced the conversation');
     // A quick swipe to the right over the conversation goes back to the session list, at any landscape width.
     const swipe = (dx) => {
       const log = q('log');
@@ -261,7 +264,8 @@ window.addEventListener('load', async () => {
     };
     swipe(40); check(full() && q('chat').classList.contains('on'), 'a short swipe left the chat');
     swipe(120); check(!full() && q('home').classList.contains('on') && !q('chat').classList.contains('on'), 'a swipe to the right in landscape did not go back to the list');
-    open('A'); check(full(), 'reopening the chat in landscape did not go full screen');
+    open('A');
+    check(full() && q('log').textContent === portraitText, 'reopening the chat in landscape did not show the conversation immediately');
     q('back').click(); check(!full(), 'leaving the chat stayed full screen');
     rotate(false);
     result.textContent = 'PASS';
