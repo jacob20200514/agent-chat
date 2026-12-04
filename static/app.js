@@ -233,11 +233,11 @@ function openCard(card) {
   state.current = session; state.visit++;
   input.value = drafts.get(sessionKey(session)) || '';
   const seen = outputs.get(sessionKey(session));
-  state.text = seen?.text ?? null; state.version = seen?.version ?? null; state.stick = true; state.failures = 0;
+  state.text = seen?.text ?? null; state.version = seen?.version ?? null; state.drawn = false; state.stick = true; state.failures = 0;
   clearAttached();
+  // The poll that starts here asks only for what changed since this session's last copy, and the conversation
+  // shows once that has come: the old copy on screen first looked like nothing new had arrived (2026-12-04).
   $('log').innerHTML = ''; setStatus(''); renderHeader(); show('chat');
-  // What this session showed last time is on screen at once; the poll that just started brings what changed.
-  if (seen) renderLog(seen.text);
   if (!input.hidden) resizeInput();
   for (const el of $('list').querySelectorAll('.card')) el.classList.toggle('current', el === card);
 }
@@ -336,7 +336,8 @@ function setStatus(text, error = false) { $('status').textContent = text || ''; 
 // Away from home the Mac is reached over a slow link, so the server sends as little as it can (server.py
 // output_reply): with nothing on the page yet, the end of the pane first and the full scrollback on the next
 // poll; afterwards only what changed since the copy the page holds. Each session's last copy stays in memory
-// for this visit (never in storage), so reopening it shows that at once.
+// for this visit (never in storage), so reopening it asks only for what changed; it shows on screen at once
+// only when the Mac cannot be reached.
 const outputs = new Map();
 function outputPath(name, version, first) {
   return '/api/sessions/' + encodeURIComponent(name) + '/output' + (version ? '?have=' + version : first ? '?first=1' : '');
@@ -351,8 +352,8 @@ async function pollChat() {
     const data = await api(outputPath(name, state.version, state.text === null), undefined, isCurrent);
     if (!isCurrent()) return;
     state.current = data.session; renderHeader();
-    const text = data.patch ? patched(state.text, data.patch) : data.text;
-    if (text !== undefined && text !== state.text) { state.text = text; renderLog(text); }
+    const text = data.patch ? patched(state.text, data.patch) : data.text ?? state.text;
+    if (text !== state.text || !state.drawn) { state.text = text; state.drawn = true; renderLog(text); }
     if (data.version) outputs.set(sessionKey(data.session), { version: data.version, text: state.text });
     else if (data.partial) delay = 0;
     const badgeChanged = updateBadge(data.badge);
@@ -369,6 +370,7 @@ async function pollChat() {
       state.timer = setTimeout(() => { if (isCurrent()) show('home'); }, 1500);
       return;
     }
+    if (!state.drawn && state.text !== null) { state.drawn = true; renderLog(state.text); }
     setStatus('连接中断，正在重连…（Agent 仍在 Mac 上运行）', true);
   }
   state.timer = setTimeout(pollChat, delay);

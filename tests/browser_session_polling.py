@@ -48,7 +48,7 @@ window.fetch = async (url, options) => {
   if (hold && active && hold.name === name && hold.action === action && (!hold.when || hold.when(call))) {
     const pending = hold; hold = null;
     pending.call = call;
-    return new Promise((resolve) => { pending.release = (data, status) => resolve(response(data, status)); });
+    return new Promise((resolve, reject) => { pending.release = (data, status) => resolve(response(data, status)); pending.fail = reject; });
   }
   if (name === 'P' && ['model', 'effort'].includes(action)) {
     if (call.body.op === 'open') return response({ options: action === 'model' ? [
@@ -329,7 +329,8 @@ async function run() {
     'user bubbles are split wrongly: ' + JSON.stringify(bubbles));
 
   // Over a slow link a chat opens with the end of its pane, then the full scrollback; afterwards polls bring
-  // only what changed, and reopening the chat shows its last copy before any answer arrives.
+  // only what changed, and reopening the chat asks for what changed since its last copy and shows the result,
+  // never the stale copy first (2026-12-04).
   if (!document.body.classList.contains('wide')) document.querySelector('#back').click();
   rows.D = {name: 'D', nickname: '长会话', agent: 'claude', agent_label: 'Claude', created: 4, state: 'busy'};
   output.D = ['d1', '旧的开头\n中间\n结尾'];
@@ -352,9 +353,24 @@ async function run() {
   pending = defer('D');
   open('D');
   await until(() => pending.release, 'reopening D did not poll');
-  check(pending.call.since === 'd2' && logText() === '中间\n结尾\n新的结尾', 'reopened D did not show its last copy at once');
+  check(pending.call.since === 'd2' && logText() === '', 'reopened D showed its stale copy before the answer: ' + logText());
   pending.release({session: rows.D, version: 'd3', patch: patches.D.d2[1]});
   await until(() => logText() === output.D[1], 'the reopened chat did not apply its patch');
+  // Nothing changed since the last copy: the answer carries no text, and the copy is shown as it is.
+  if (!document.body.classList.contains('wide')) document.querySelector('#back').click();
+  pending = defer('D');
+  open('D');
+  await until(() => pending.release, 'reopening unchanged D did not poll');
+  check(pending.call.since === 'd3' && logText() === '', 'reopened unchanged D showed its copy before the answer');
+  pending.release({session: rows.D, version: 'd3'});
+  await until(() => logText() === output.D[1], 'unchanged D was not shown after its answer');
+  // The Mac cannot be reached: the last copy is shown with the reconnecting status.
+  if (!document.body.classList.contains('wide')) document.querySelector('#back').click();
+  pending = defer('D');
+  open('D');
+  await until(() => pending.release, 'reopening D offline did not poll');
+  pending.fail(new TypeError('Failed to fetch'));
+  await until(() => logText() === output.D[1] && document.querySelector('#status').textContent.includes('连接中断'), 'offline D did not fall back to its last copy');
 }
 function checkTextSize(offset, chat = false) {
   const sizes = {'#home h1': 17, '.card b': 16, '.card .muted': 13, '.card .preview': 13, '.card .tag': 12};
