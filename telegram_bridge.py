@@ -674,7 +674,8 @@ class Bridge:
             return
         session = self.current(bound)
         with self.session_lock(session['name']):
-            if not menu_showing(self.host.clean(self.host.screen(session['name']))):
+            raw = self.host.screen(session['name'])
+            if not menu_showing(self.host.clean(raw)) or self.host.input_box_open(raw, bound['agent']):
                 self.answer(callback, '菜单已经没了，没有按键。')
                 return
             self.host.send_keys(session['name'], payload['key'], pause=0)
@@ -1065,7 +1066,8 @@ class Bridge:
 
     def update_menu(self, thread, bound, raw, live):
         text = self.host.clean(raw)
-        showing = menu_showing(text) and not any(prompt in text for prompt in self.host.TRUST_PROMPTS)
+        showing = (menu_showing(text) and not self.host.input_box_open(raw, bound['agent'])
+                   and not any(prompt in text for prompt in self.host.TRUST_PROMPTS))
         if showing:
             tail = '\n'.join(text.split('\n')[-MENU_LINES:])
             key = hashlib.sha1(tail.encode()).hexdigest()

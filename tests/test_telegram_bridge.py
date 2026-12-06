@@ -150,6 +150,17 @@ class BridgeTest(unittest.TestCase):
         self.wait_text('menu chose 1', thread)
         self.fake.wait(lambda: any('菜单已处理' in p['text'] for p in self.fake.sent('editMessageText')), what='menu closed')
 
+    def test_usage_limit_footer_is_no_menu(self):
+        # 2026-12-06: Claude out of usage keeps "Continuing automatically at ... · Esc to cancel" under its input
+        # box. That was taken for a menu: digit buttons typed "222" into the box and messages were refused.
+        thread = self.new_topic('tg-limit')
+        self.fake.message('LIMIT', thread=thread)
+        self.wait_text("hit your weekly limit", thread)
+        time.sleep(telegram_bridge.WATCH_SECONDS * 2 + 0.5)
+        self.assertFalse([t for t in self.texts(thread) if 'Agent 在等你选' in t])
+        self.fake.message('still there?', thread=thread)
+        self.wait_text('ECHO: still there?', thread)
+
     def test_closed_session_ends_the_topic(self):
         thread = self.new_topic('tg-gone')
         subprocess.run([REAL_TMUX, '-L', self.socket, 'kill-session', '-t', '=tg-gone'], check=True)

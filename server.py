@@ -656,7 +656,8 @@ def session_snapshot(session, raw):
         if working is None:
             working = busy(raw, session['agent'])
         session['state'] = 'busy' if working else 'idle'
-    session['choice'] = session['state'] != 'exited' and choice_menu(text)
+    session['choice'] = (session['state'] != 'exited' and choice_menu(text)
+                         and not input_box_open(raw, session['agent']))
     update_agent_status(session, text)
     if session['agent'] == 'pi' and session['state'] != 'exited':
         update_pi_turn(session)
@@ -684,9 +685,27 @@ def completed_replies():
     return replies
 
 
+RULE_LINE = re.compile(r'^\s*─{20,}\s*$')
+
+
+def input_box_open(raw, agent):
+    """Claude and CodeBuddy draw their input box as a prompt line between two full-width rules, and a pick-one
+    list takes its place. While the box is at the bottom of the (uncleaned) pane, a key hint under it is the
+    box's own status line -- Claude waiting out a usage limit shows "Continuing automatically at ... · Esc to
+    cancel" there (2026-12-06) -- and no menu is open. Codex draws no rules; Pi's editor has no prompt mark."""
+    if agent not in ('claude', 'codebuddy'):
+        return False
+    lines = raw.rstrip().split('\n')[-40:]
+    # The box's lower rule has at most a few status lines under it; its upper rule has the prompt line under it.
+    bottom = next((i for i in range(len(lines) - 1, max(-1, len(lines) - 7), -1) if RULE_LINE.match(lines[i])), None)
+    top = next((i for i in range(bottom - 1, -1, -1) if RULE_LINE.match(lines[i])), None) if bottom else None
+    return top is not None and bool(PROMPT_LINE.match(lines[top + 1]))
+
+
 def choice_menu(text):
     """True while the CLI shows a pick-one list (e.g. a question with numbered options): either its key hint
-    is on screen or the cursor sits on a numbered option. Only the bottom of the pane is read."""
+    is on screen or the cursor sits on a numbered option. Only the bottom of the pane is read. Callers that
+    have the raw pane also check input_box_open()."""
     tail = text.rstrip().splitlines()[-20:]
     hint = any(re.search(r'enter to select|esc to cancel|escape/ctrl\+c cancel', line, re.I) for line in tail)
     cursor = any(re.search(r'[❯›]\s*\d+\.\s', line) for line in tail)
@@ -884,7 +903,7 @@ def slash(name, command, *, agent=None):
     before = screen(name)
     if agent == 'pi' and busy(before, agent):
         raise RuntimeError('Pi 正在处理消息，请等这轮结束后再试')
-    if choice_menu(before):
+    if choice_menu(before) and not input_box_open(before, agent):
         raise RuntimeError('CLI 正停在选择菜单里，请先在输入框回复或在终端里选完，再切换')
     if agent == 'pi' and pi_editor_text(before) != '':
         raise RuntimeError('Pi 输入框里有草稿或当前界面无法操作，请返回空白输入框后再试')
@@ -1262,7 +1281,7 @@ def deliver_message(name, body, session=None):
             return 409, {'code': 'CODEX_USAGE_OPEN', 'error': '未发送。请点「Esc」退出 Codex 用量页后重发。'}
     if session['agent'] == 'pi' and pi_picker(view):
         return 409, {'code': 'PI_PICKER_OPEN', 'error': '未发送。请点 Esc 退出 Pi 选择菜单后重发。'}
-    if from_voice and choice_menu(view):
+    if from_voice and choice_menu(view) and not input_box_open(view, session['agent']):
         return 409, {'code': 'VOICE_CHOICE_OPEN', 'error': 'Agent 正在等你选菜单；处理后再重试发送语音文字。'}
     if session['agent'] in ('claude', 'codebuddy'):
         clear_trust_prompt(name)

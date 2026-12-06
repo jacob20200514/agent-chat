@@ -5,6 +5,7 @@ keeps the records Agent Chat reads: its registry entry (FAKE_HOME/.claude/sessio
 and a transcript (FAKE_HOME/.claude/projects/fake/<session>.jsonl). Bracketed paste is on, like the real CLIs, so
 a multi-line message arrives as one. A message is answered after WORK seconds with "ECHO: <message>", except:
   MENU      shows a pick-one list and waits for 1, 2 or Esc
+  LIMIT     answers like Claude out of usage: the input box comes back with "· Esc to cancel" under it
   REPLY:<x> answers with the text in the file named x
   QUIT      exits
 """
@@ -48,8 +49,12 @@ def out(text):
     sys.stdout.flush()
 
 
-def prompt():
-    out('\n' + '─' * 40 + '\n❯ \n' + '─' * 40 + '\n  ⏵⏵ bypass permissions on\n')
+def prompt(status=''):
+    out('\n' + '─' * 40 + '\n❯ \n' + '─' * 40 + '\n' + status + '  ⏵⏵ bypass permissions on\n')
+
+
+LIMITED = ('  ⚠ Usage limit reached · limit resets Dec 11 at 6pm\n'
+           '    Continuing automatically at Dec 11 at 6pm · Esc to cancel · /usage-credits to continue now\n')
 
 
 def read_key(timeout=None):
@@ -77,6 +82,14 @@ def answer(message):
         status('waiting')
         text = 'menu ' + menu()
         status('busy')
+    elif command == 'LIMIT':
+        text = "You've hit your weekly limit · resets Dec 11 at 6pm"
+        record({'type': 'assistant', 'uuid': str(uuid.uuid4()), 'timestamp': stamp(),
+                'message': {'role': 'assistant', 'stop_reason': 'end_turn', 'content': [{'type': 'text', 'text': text}]}})
+        status('idle')
+        out('\n  ⎿  ' + text + '\n')
+        prompt(LIMITED)
+        return
     elif command.startswith('REPLY:'):
         text = Path(command[6:]).read_text()
     else:
