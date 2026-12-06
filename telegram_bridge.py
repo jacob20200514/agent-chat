@@ -146,6 +146,9 @@ class Bridge:
         self.state = host.load(STATE, {})
         self.state.setdefault('offset', 0)
         self.state.setdefault('topics', {})
+        # message_id -> {'message', 'sending'}: chat messages fetched (the offset is already past them) and not yet
+        # handled. A restart mid-transcription lost a voice note without a trace (2026-12-06); start() resumes them.
+        self.state.setdefault('inflight', {})
         self.live = {}           # topic -> runtime only: progress and menu messages
         self.queues = {}
         self.buttons = {}        # callback id -> (created, payload)
@@ -268,6 +271,7 @@ class Bridge:
         print('telegram: ready as @%s, private-chat topics %s' % (
             me.get('username', '?'), 'on' if me.get('has_topics_enabled') else 'OFF (turn on Threaded Mode in @BotFather)'), flush=True)
         self.clear_stale_progress()
+        self.resume_inflight()
         try:
             commands = [{'command': c, 'description': d} for c, d in (
                 ('new', '新建 Agent 会话'), ('sessions', '正在运行的会话'), ('cancel', '打断（Esc）'),
@@ -297,10 +301,9 @@ class Bridge:
                 self.mark(poll_ok_at=self.now_ms(), failures=0)
             for update in updates or ():
                 with self.lock:
-                    # Saved before the update is handled: a crash loses this one message instead of typing it
-                    # into an agent twice.
+                    # Saved before the update is handled, so Telegram will not send it again: a chat message is
+                    # kept in 'inflight' until handled instead (resume_inflight), and nothing is typed twice.
                     self.state['offset'] = max(self.state['offset'], update['update_id'] + 1)
-                self.persist()
                 self.dispatch(update)
 
     def allowed(self, sender, chat):
@@ -316,15 +319,50 @@ class Bridge:
         callback = update.get('callback_query')
         if message:
             if not self.allowed(message.get('from'), message.get('chat')):
-                return
+                return self.persist()
             if any(key.startswith('forum_topic_') or key.startswith('general_forum_topic_') for key in message):
-                return  # topic created/edited/closed notices
+                return self.persist()  # topic created/edited/closed notices
+            if batchable(message):
+                with self.lock:
+                    self.state['inflight'][str(message['message_id'])] = {'message': message}
+            self.persist()
             self.enqueue(thread_of(message), ('message', message))
         elif callback:
+            self.persist()
             source = callback.get('message') or {}
             if not self.allowed(callback.get('from'), source.get('chat')):
                 return
             self.enqueue(thread_of(source), ('callback', callback))
+        else:
+            self.persist()
+
+    def resume_inflight(self):
+        """Chat messages a restart caught between fetching and handling. Not yet on their way to the agent: handled
+        again now. Already being typed in: maybe sent, so the user is asked to look instead of it going in twice."""
+        with self.lock:
+            left = sorted(self.state['inflight'].values(), key=lambda entry: entry['message']['message_id'])
+        for entry in left:
+            message = entry['message']
+            if entry.get('sending'):
+                self.handled([message])
+                self.notice(thread_of(message), 'Agent Chat 重启时这条正在发给 Agent，可能没发出去：看一眼会话，没收到就重发。',
+                            reply_to=message['message_id'])
+            else:
+                self.enqueue(thread_of(message), ('message', message))
+
+    def handled(self, messages):
+        with self.lock:
+            for message in messages:
+                self.state['inflight'].pop(str(message['message_id']), None)
+        self.persist()
+
+    def sending(self, messages):
+        with self.lock:
+            for message in messages:
+                entry = self.state['inflight'].get(str(message['message_id']))
+                if entry:
+                    entry['sending'] = True
+        self.persist()
 
     def enqueue(self, thread, item):
         with self.lock:
@@ -356,10 +394,13 @@ class Bridge:
                         else:
                             pending = following
                             break
-                    if pending and pending[0] == 'message' and command_of(pending[1])[0] == 'cancel':
-                        self.notice(thread, '还没发出的 %d 条消息已丢弃。' % len(batch))
-                    else:
-                        self.handle_batch(thread, batch)
+                    try:
+                        if pending and pending[0] == 'message' and command_of(pending[1])[0] == 'cancel':
+                            self.notice(thread, '还没发出的 %d 条消息已丢弃。' % len(batch))
+                        else:
+                            self.handle_batch(thread, batch)
+                    finally:
+                        self.handled(batch)
                 elif item[0] == 'message':
                     self.handle_command(thread, item[1])
                 else:
@@ -809,6 +850,7 @@ class Bridge:
         body = {'text': text, 'id': 'tg:%d' % messages[0]['message_id'],
                 'voice_session': {'agent': bound['agent'], 'created': bound['created']}}
         with self.session_lock(session['name']):
+            self.sending(messages)
             status, result = self.host.deliver_message(session['name'], body)
         if status == 200:
             with self.lock:

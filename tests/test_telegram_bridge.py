@@ -272,6 +272,40 @@ class BridgeTest(unittest.TestCase):
         time.sleep(3)
         self.assertEqual(sum('ECHO:' in t for t in self.texts(thread)[before:]), 1)
 
+    def test_restart_resumes_messages_fetched_but_not_handled(self):
+        # A restart while a voice note was being transcribed lost it without a trace (2026-12-06).
+        thread = self.new_topic('tg-inflight')
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+
+        def stuck(*args):
+            gate.wait()
+            raise SystemExit  # ends the stopped bridge's worker quietly, as the killed process did
+
+        self.bridge.compose = stuck
+        self.fake.message('重启前发的', thread=thread)
+        saved = lambda: server.load(telegram_bridge.STATE, {}).get('inflight', {})
+        self.fake.wait(saved, what='kept in flight')
+        self.bridge.stopped.set()
+        time.sleep(1.5)
+        self.bridge = self.start_bridge()
+        self.assertIn('重启前发的', self.wait_text('ECHO:', thread))
+        self.fake.wait(lambda: not saved(), what='handled')
+        # One that was already being typed in is not typed again: the user is asked to check.
+        self.bridge.stopped.set()
+        time.sleep(1.5)
+        state = server.load(telegram_bridge.STATE, {})
+        state['inflight'] = {'990': {'sending': True, 'message': {
+            'message_id': 990, 'text': '打到一半', 'message_thread_id': thread, 'is_topic_message': True,
+            'from': {'id': 42}, 'chat': {'id': 42, 'type': 'private'}}}}
+        server.save(telegram_bridge.STATE, state)
+        echoes = sum('ECHO:' in t for t in self.texts(thread))
+        self.bridge = self.start_bridge()
+        self.wait_text('可能没发出去', thread)
+        self.assertEqual(saved(), {})
+        time.sleep(2)
+        self.assertEqual(sum('ECHO:' in t for t in self.texts(thread)), echoes)
+
     def test_sessions_opens_a_running_session_in_a_topic(self):
         server.create_session('claude', 'existing')
         time.sleep(1.5)
