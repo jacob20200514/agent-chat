@@ -32,8 +32,8 @@ def millis(stamp):
 
 
 def reply_status(scope, reply=None):
-    """reply is (id, timestamp[, excerpt[, asked]]); the excerpt is there only while no message of the user's
-    follows, and asked is when the user's latest message was recorded."""
+    """reply is (id, timestamp[, excerpt[, asked[, text]]]); the excerpt is there only while no message of the
+    user's follows, asked is when the user's latest message was recorded, and text is the whole reply."""
     def digest(value):
         return hashlib.sha256(value.encode()).hexdigest()[:24]
 
@@ -43,6 +43,8 @@ def reply_status(scope, reply=None):
         status['excerpt'] = answer
     if millis(asked) is not None:
         status['asked_at'] = millis(asked)
+    if len(reply or ()) > 4 and ident:
+        status['text'] = reply[4]
     return status
 
 
@@ -97,14 +99,12 @@ def reverse_records(path, needles=()):
             yield row
 
 
-@lru_cache(maxsize=48)
-def latest_reply(path, agent, modified_ns, size):
-    """(id, timestamp, excerpt) of the latest final reply, then asked: when the user's latest message was recorded.
-    The reply's three are None before the first reply; all is None when neither is found. The excerpt is None once the user has asked again, as the CLI
-    records it: Claude marks what the user typed as origin "human"; CodeBuddy marks slash commands, their output
-    and ! shell input skipRun, and task notifications and scheduled prompts isMeta; every Codex turn, which a
-    message of the user's starts, records task_started. When the user has not asked since the reply, the scan
-    goes on to the message the reply answers: the session list shows it while a turn the user did not start runs."""
+def scan_reply(path, agent, want_asked=True):
+    """The latest final reply as (id, timestamp, full text, whether a message of the user's follows it), whether
+    the user has asked since, and when. Without want_asked the scan stops at the reply.
+    What counts as the user asking again, as the CLI records it: Claude marks what the user typed as origin
+    "human"; CodeBuddy marks slash commands, their output and ! shell input skipRun, and task notifications and
+    scheduled prompts isMeta; every Codex turn, which a message of the user's starts, records task_started."""
     completed = reply = asked_at = None
     asked = False
     for row in reverse_records(path):
@@ -116,7 +116,7 @@ def latest_reply(path, agent, modified_ns, size):
             if (not reply and kind == 'assistant' and not any(row.get(flag) for flag in ('isSidechain', 'isMeta', 'isApiErrorMessage'))
                     and row.get('uuid') and msg.get('role') == 'assistant' and msg.get('stop_reason') == 'end_turn'
                     and text_block(msg.get('content'), 'text')):
-                reply = row['uuid'], row.get('timestamp'), None if asked else excerpt(block_text(msg['content'], 'text'))
+                reply = row['uuid'], row.get('timestamp'), block_text(msg['content'], 'text'), asked
         elif agent == 'codebuddy':
             meta = row.get('providerData') or {}
             user = kind == 'message' and row.get('role') == 'user' and not meta.get('skipRun') and not meta.get('isMeta')
@@ -128,8 +128,7 @@ def latest_reply(path, agent, modified_ns, size):
                 if (not reply and completed and kind == 'message' and row.get('role') == 'assistant'
                         and row.get('status') == 'completed' and row.get('id')
                         and text_block(row.get('content'), 'output_text')):
-                    answer = None if asked else excerpt(block_text(row['content'], 'output_text'))
-                    reply = row['id'], completed.get('timestamp'), answer
+                    reply = row['id'], completed.get('timestamp'), block_text(row['content'], 'output_text'), asked
                 completed = None
         else:  # codex
             payload = row.get('payload') or {}
@@ -143,12 +142,34 @@ def latest_reply(path, agent, modified_ns, size):
             if (not reply and completed and completed[0] and kind == 'response_item' and payload.get('type') == 'message'
                     and payload.get('role') == 'assistant' and payload.get('phase') == 'final_answer'
                     and text_block(payload.get('content'), 'output_text')):
-                reply = (*completed, None if asked else excerpt(block_text(payload['content'], 'output_text')))
+                reply = (*completed, block_text(payload['content'], 'output_text'), asked)
         if user and not asked:
             asked, asked_at = True, row.get('timestamp')
-        if reply and asked:
+        if reply and (asked or not want_asked):
             break
-    return (*(reply or (None, None, None)), asked_at) if reply or asked else None
+    return reply, asked, asked_at
+
+
+@lru_cache(maxsize=48)
+def latest_reply(path, agent, modified_ns, size):
+    """(id, timestamp, excerpt) of the latest final reply, then asked: when the user's latest message was recorded.
+    The reply's three are None before the first reply; all is None when neither is found. The excerpt is None once
+    the user has asked again (see scan_reply). When the user has not asked since the reply, the scan goes on to the
+    message the reply answers: the session list shows it while a turn the user did not start runs."""
+    reply, asked, asked_at = scan_reply(path, agent)
+    if not reply and not asked:
+        return None
+    if not reply:
+        return None, None, None, asked_at
+    ident, stamp, text, asked_after = reply
+    return ident, stamp, None if asked_after else excerpt(text), asked_at
+
+
+@lru_cache(maxsize=16)
+def reply_text(path, agent, modified_ns, size):
+    """(id, full text) of the latest final reply, for the Telegram side; None before the first one."""
+    reply = scan_reply(path, agent, want_asked=False)[0]
+    return (reply[0], reply[2]) if reply else None
 
 
 # Claude publishes its own presence in the session registry: 'waiting' is a permission prompt or an
@@ -248,9 +269,10 @@ def bound_codex_transcript(root, pid, started):
     return None, None
 
 
-def native_status(agent, process, home):
+def native_status(agent, process, home, full=False):
     """(reply status, whether a turn is running) for the CLI process; either is None when not exposed.
-    CodeBuddy's turn state is not read from its transcript: an interrupted turn writes no end record."""
+    CodeBuddy's turn state is not read from its transcript: an interrupted turn writes no end record.
+    With full, the status also carries the reply's whole text (the Telegram side sends it; the page never)."""
     if not process:
         return None, None
     pid, started = process
@@ -278,6 +300,10 @@ def native_status(agent, process, home):
             try:
                 info = path.stat()
                 reply = latest_reply(path, agent, info.st_mtime_ns, info.st_size)
+                if full and reply and reply[0]:
+                    whole = reply_text(path, agent, info.st_mtime_ns, info.st_size)
+                    if whole and whole[0] == reply[0]:
+                        reply = (*reply, whole[1])
                 if agent == 'codex':
                     working = codex_turn_open(path, info.st_size)
             except FileNotFoundError:

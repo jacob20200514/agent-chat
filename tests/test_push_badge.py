@@ -92,6 +92,21 @@ class BadgeTest(unittest.TestCase):
         self.badges.read('phone', {'session': 'A:1', 'ref': a})
         self.assertEqual(self.badges.status('phone')['count'], 1)
 
+    def test_read_everywhere_before_and_after_the_scan(self):
+        a, b = self.reply('1', 1100), self.reply('2', 1200)
+        self.badges.read_everywhere('A:1', a)   # delivered to Telegram before the scan saw it
+        self.badges.scan({'A:1': a})
+        self.assertEqual(self.badges.status('phone')['count'], 0)
+        self.badges.scan({'A:1': b})
+        self.assertEqual(self.badges.status('phone')['count'], 1)
+        self.badges.read_everywhere('A:1', b)
+        self.advance()
+        self.badges.deliver()
+        self.assertEqual(self.badges.status('phone')['count'], 0)
+        self.assertFalse(self.push.sent)
+        self.badges.read_everywhere('A:1', a)   # an older reply never takes back a newer read
+        self.assertEqual(self.badges.status('phone')['count'], 0)
+
     def test_one_per_session_and_scope_change(self):
         self.badges.scan({'A:1': self.reply('1', 1100)})
         self.badges.scan({'A:1': self.reply('2', 1200)})

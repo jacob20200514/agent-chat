@@ -129,15 +129,27 @@ class Badges:
             raise ValueError('invalid read position')
         with self.lock:
             device = self.devices.get(login) if self.active(login) else None
-            if device and ref[2] >= device['since']:
-                old = device['read'].get(key)
-                if ref != old and (old is None or ref[2] >= old[2]):
-                    device['read'][key] = ref
-                    unread = device['unread'].get(key, {}).get('ref')
-                    if unread == ref or (unread and unread[0] == ref[0] and unread[2] < ref[2]):
-                        del device['unread'][key]
-                    self.persist()
+            if device and self.mark_read(device, key, ref):
+                self.persist()
             return self.snapshot(device)
+
+    def read_everywhere(self, key, ref):
+        """A reply the user was given elsewhere (Telegram) is read on every device. Read before a device's
+        background scan, it is never counted; one already pushed stays in that badge until the next push."""
+        with self.lock:
+            if [device for device in self.devices.values() if self.mark_read(device, key, ref)]:
+                self.persist()
+
+    @staticmethod
+    def mark_read(device, key, ref):
+        old = device['read'].get(key)
+        if ref[2] < device['since'] or ref == old or (old is not None and ref[2] < old[2]):
+            return False
+        device['read'][key] = ref
+        unread = device['unread'].get(key, {}).get('ref')
+        if unread == ref or (unread and unread[0] == ref[0] and unread[2] < ref[2]):
+            del device['unread'][key]
+        return True
 
     def scan(self, sessions):
         with self.lock:

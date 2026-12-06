@@ -102,6 +102,40 @@ enable_push() {
   echo "已启用角标支持。请用 HTTPS 从 iPhone 主屏幕打开 Agent Chat，再点会话列表右上角「···」→「主屏幕角标」。"
 }
 
+telegram_status() {
+  [ -f "$DATA/telegram.json" ] || { echo "Telegram：未配置"; return 0; }
+  "$(service_python)" - "$DATA/telegram-status.json" <<'PY'
+import json, sys, time
+try:
+    s = json.load(open(sys.argv[1]))
+except (OSError, ValueError):
+    print('Telegram：已配置，服务还没写状态（刚启动或未运行）'); sys.exit()
+def ago(ms):
+    if not ms: return '从未'
+    m = int(time.time() - ms / 1000) // 60
+    return '%d 分钟前' % m if m < 120 else time.strftime('%m-%d %H:%M', time.localtime(ms / 1000))
+if not s.get('enabled'):
+    print('Telegram：未启用（%s）' % ('钥匙串里没有机器人令牌' if s.get('reason') == 'no token' else '令牌被拒或配置无效，见 agentchat logs'))
+else:
+    line = 'Telegram：收消息 %s 成功，发消息 %s 成功' % (ago(s.get('poll_ok_at')), ago(s.get('send_ok_at')))
+    if s.get('failures'):
+        line += '；连续失败 %d 次，最后错误 %s（%s）' % (s['failures'], s.get('last_error', '?'), ago(s.get('failed_at')))
+    print(line)
+PY
+}
+
+telegram_token() {
+  # Over ssh (Termius, another Mac) the login keychain shows as locked and cannot ask, so adding fails with
+  # "User interaction is not allowed" (2026-12-06). Unlocking it with the Mac's login password fixes that.
+  if [ -n "${SSH_CONNECTION:-}" ]; then
+    echo "你是通过 SSH 连进来的，先解锁这台 Mac 的登录钥匙串（输入 Mac 的开机登录密码，屏幕上不显示）："
+    /usr/bin/security unlock-keychain "$HOME/Library/Keychains/login.keychain-db" || exit 1
+  fi
+  echo "粘贴 @BotFather 给的令牌（输入时屏幕上不显示），回车后再粘贴一次："
+  /usr/bin/security add-generic-password -U -s agent-chat-telegram -a bot -w || exit 1
+  launchctl kickstart -k "$DOMAIN/$LABEL" && echo "已保存到钥匙串并重启 Agent Chat。"
+}
+
 case "${1:-status}" in
   install) install "${2:-}" ;;
   enable-push) enable_push ;;
@@ -109,8 +143,9 @@ case "${1:-status}" in
   start)   launchctl bootstrap "$DOMAIN" "$PLIST" 2>/dev/null || launchctl kickstart "$DOMAIN/$LABEL" ;;
   stop)    launchctl bootout "$DOMAIN/$LABEL" ;;
   restart) launchctl kickstart -k "$DOMAIN/$LABEL" ;;
-  status)  launchctl list | /usr/bin/grep "$LABEL" || echo "未运行"; curl -s --noproxy '*' -o /dev/null -w "本机 http %{http_code}\n" "http://127.0.0.1:$PORT/" || true ;;
+  status)  launchctl list | /usr/bin/grep "$LABEL" || echo "未运行"; curl -s --noproxy '*' -o /dev/null -w "本机 http %{http_code}\n" "http://127.0.0.1:$PORT/" || true; telegram_status ;;
+  telegram-token) telegram_token ;;
   passwd)  "$(service_python)" "$REPO/server.py" set-password ;;
   logs)    tail -n 50 "$DATA/server.log" ;;
-  *) echo "用法: agentchat install [--https-only]|enable-push|url|start|stop|restart|status|passwd|logs"; exit 2 ;;
+  *) echo "用法: agentchat install [--https-only]|enable-push|url|start|stop|restart|status|passwd|logs|telegram-token"; exit 2 ;;
 esac

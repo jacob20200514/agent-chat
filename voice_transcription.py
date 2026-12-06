@@ -1,4 +1,4 @@
-"""Bounded local transcription for browser recordings. No agent or network API."""
+"""Bounded local transcription for browser recordings and Telegram voice messages. No agent or network API."""
 import json
 import os
 from pathlib import Path
@@ -44,6 +44,8 @@ def container(data):
         return 'mov'
     if data.startswith(b'\x1a\x45\xdf\xa3') and b'\x42\x82\x84webm' in data[:4096]:
         return 'matroska'
+    if data.startswith(b'OggS'):
+        return 'ogg'  # Telegram voice messages: Opus in Ogg
     raise VoiceError(415, 'VOICE_FORMAT', '这段录音格式不受支持，请使用 Safari 或 Chrome 重新录制。')
 
 

@@ -34,6 +34,7 @@ from urllib.parse import parse_qs, unquote
 import model_catalogs
 import push_badge
 import reply_status
+import telegram_bridge
 import voice_transcription
 
 ROOT = Path(__file__).resolve().parent
@@ -507,7 +508,7 @@ def pi_transcript(path, modified_ns, size):
     with path.open(encoding='utf-8') as log:
         header = json.loads(next(log))
         if header.get('type') != 'session':
-            return '', None, None, None, (), None
+            return '', None, None, None, (), None, None
         entries = {}
         leaf = None
         for line in log:
@@ -517,7 +518,7 @@ def pi_transcript(path, modified_ns, size):
             if entry.get('id'):
                 leaf = entry['id']
                 entries[leaf] = entry
-    preview, preview_at, reply, selection, asked = None, None, None, None, []
+    preview, preview_at, reply, selection, asked, full = None, None, None, None, [], None
     while leaf:
         entry = entries.get(leaf, {})
         leaf = entry.get('parentId')
@@ -534,7 +535,8 @@ def pi_transcript(path, modified_ns, size):
         elif reply is None and msg['role'] == 'assistant' and msg.get('stopReason') == 'stop' and pi_message_text(msg).strip():
             # The excerpt is kept only while no message of the user's follows the reply.
             reply = (entry['id'], entry.get('timestamp'), None if asked else reply_status.excerpt(pi_message_text(msg)))
-    return preview or '', reply, selection, header.get('id'), tuple(asked), preview_at
+            full = pi_message_text(msg)
+    return preview or '', reply, selection, header.get('id'), tuple(asked), preview_at, full
 
 
 def pi_pane_settings(name):
@@ -614,7 +616,7 @@ def drop_pi_editor(raw):
     return '\n'.join(lines[:top])
 
 
-def update_pi_turn(session):
+def update_pi_turn(session, full=False):
     # Only use metadata explicitly published by this pane, not another Pi session in the same directory.
     provider, filename, request = pi_pane_settings(session['name'])
     if provider:
@@ -625,11 +627,11 @@ def update_pi_turn(session):
         return
     try:
         info = path.stat()
-        preview, reply, selection, session_id, _, preview_at = pi_transcript(path, info.st_mtime_ns, info.st_size)
+        preview, reply, selection, session_id, _, preview_at, text = pi_transcript(path, info.st_mtime_ns, info.st_size)
         if preview:
             session['preview'], session['preview_at'] = preview, preview_at
         if session_id:
-            session['reply'] = reply_status.reply_status(f'pi:{path}', reply)
+            session['reply'] = reply_status.reply_status(f'pi:{path}', (*reply, None, text) if full and reply else reply)
         # Older instances of the extension only publish the transcript path. The footer may omit
         # the provider, so match the recorded selection against the visible model before using it.
         if not provider and not session.get('model_provider') and selection and selection[1] == session.get('model'):
@@ -1182,6 +1184,12 @@ def create_session(agent, nickname):
     return name
 
 
+def close_session(name):
+    tmux('kill-session', '-t', '=' + name)
+    with state_lock:
+        meta = load('sessions.json', {}); meta.pop(name, None); save('sessions.json', meta)
+
+
 def accept_trust_prompt(name):
     """Claude and CodeBuddy ask on every start in ~ whether the folder is trusted, and Claude's default
     answer is to exit: the first chat message's Enter used to close the new session. The user chose ~ as
@@ -1530,9 +1538,7 @@ class Handler(BaseHTTPRequestHandler):
             if action == 'kill':
                 if body.get('confirm') != name:
                     return self.reply(400, {'error': '需要确认'})
-                tmux('kill-session', '-t', '=' + name)
-                with state_lock:
-                    meta = load('sessions.json', {}); meta.pop(name, None); save('sessions.json', meta)
+                close_session(name)
                 return self.reply(200, {})
             # One writer at a time per session: a second phone or tab waits its turn instead of interleaving keys.
             lock = session_lock(name)
@@ -1760,6 +1766,8 @@ def main():
             print('Agent Chat Web Push ready (opt-in)', flush=True)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         print('Agent Chat Web Push unavailable: ' + type(exc).__name__, flush=True)
+    # The Telegram side, when DATA/telegram.json names the user and the keychain has the bot token.
+    telegram_bridge.start(sys.modules[__name__])
     print('agent-chat listening on http://%s:%d%s' % (HOST, PORT, ' and this Mac\'s Tailscale address' if TAILNET else ''), flush=True)
     server.serve_forever()
 
