@@ -527,7 +527,7 @@ class Bridge:
     def handle_callback(self, thread, callback):
         with self.lock:
             entry = self.buttons.get(callback.get('data'))
-            if entry and entry[1]['kind'] != 'key':  # menu keys can be pressed again (↓ ↓ ↓); the rest act once
+            if entry and entry[1]['kind'] not in ('key', 'screen'):  # these can be pressed again (↓ ↓ ↓); the rest act once
                 del self.buttons[callback['data']]
         message_id = (callback.get('message') or {}).get('message_id')
         if entry is None:
@@ -545,6 +545,13 @@ class Bridge:
             elif kind == 'bind':
                 self.answer(callback)
                 self.bind_existing(payload['session'], payload['created'], message_id, payload.get('topic'))
+            elif kind == 'screen':
+                bound = self.topic(thread)
+                if not bound or bound.get('closed') or bound['session'] != payload['session']:
+                    self.answer(callback, '会话已经变了。')
+                else:
+                    self.answer(callback)
+                    self.show_screen(thread, bound)
             elif kind == 'key':
                 self.press(thread, payload, callback)
             elif kind == 'option':
@@ -709,9 +716,7 @@ class Bridge:
         with self.session_lock(session['name']):
             self.host.close_session(session['name'])
         self.end(thread, '已关闭', announce=False)
-        try:
-            self.call('deleteForumTopic', {'chat_id': self.user, 'message_thread_id': thread})
-        except telegram_api.TelegramError:
+        if not self.drop_topic(thread):
             self.edit(message_id, '已关闭会话 <code>%s</code>；话题没删掉，可以手动删。' % telegram_format.escape(session['name']))
             self.rename_topic(thread, '✖ ' + bound['title'])
 
@@ -893,12 +898,13 @@ class Bridge:
             '这个话题没有连着会话。在这里发 /new 新建一个接上。'
 
     def end(self, thread, reason, announce=True):
+        """Unbinds the topic; True when this call did it."""
         if thread is None:
-            return
+            return False
         with self.lock:
             bound = self.topic(thread)
             if not bound or bound.get('closed'):
-                return
+                return False
             bound['closed'] = True
             bound['ended'] = reason or '话题已删除'
             live = self.live.pop(str(thread), {})
@@ -909,7 +915,16 @@ class Bridge:
         if live.get('menu'):
             self.delete(live['menu'])
         if announce and reason:
-            self.notice(thread, '会话已结束：%s。到主聊天发 /new 新建。' % reason)
+            self.notice(thread, '会话已结束：%s。在这里发 /new 可以新建一个接上。' % reason)
+        return True
+
+    def drop_topic(self, thread):
+        """Deletes the topic; False when Telegram would not."""
+        try:
+            self.call('deleteForumTopic', {'chat_id': self.user, 'message_thread_id': thread})
+            return True
+        except telegram_api.TelegramError as exc:
+            return 'thread not found' in (exc.description or '')  # the user deleted it already
 
     def forget_progress(self, bound):
         with self.lock:
@@ -925,11 +940,12 @@ class Bridge:
             self.forget_progress(bound)
 
     def observe(self, bound):
-        """{'session', 'raw', 'working', 'reply'} for a bound session now, or None when it is gone or replaced."""
+        """{'session', 'raw', 'working', 'reply'} for a bound session now, None when it is gone or replaced, or
+        {'unknown': True} when tmux could not be asked."""
         try:
             rows = self.host.list_sessions(bound['session'])
         except (RuntimeError, subprocess.SubprocessError):
-            return None
+            return {'unknown': True}
         session = next((row for row in rows if row['name'] == bound['session']), None)
         if not session or session['created'] != bound['created']:
             return None
@@ -991,7 +1007,13 @@ class Bridge:
     def watch_topic(self, thread, bound):
         seen = self.observe(bound)
         if seen is None:
-            return self.end(thread, 'tmux 会话已关闭')
+            # Closed on the page or in a terminal: the topic goes, as with /close. An agent that exited
+            # with its tmux session still there keeps the topic and says so (below).
+            if self.end(thread, 'tmux 会话已关闭', announce=False) and not self.drop_topic(thread):
+                self.notice(thread, '会话已结束：tmux 会话已关闭。在这里发 /new 可以新建一个接上。')
+            return None
+        if seen.get('unknown'):
+            return None
         if seen.get('exited'):
             return self.end(thread, '%s 已退出' % self.host.AGENTS[bound['agent']]['label'])
         if seen.get('starting'):
@@ -1023,14 +1045,15 @@ class Bridge:
         if seen['working']:
             live.pop('idle_since', None)
             if not live.get('progress'):
-                live['progress'] = self.say(thread, '⏳ 运行中')
+                live['progress_buttons'] = [[self.button('看屏幕', kind='screen', session=bound['session'])]]
+                live['progress'] = self.say(thread, '⏳ 运行中', buttons=live['progress_buttons'])
                 live['started'] = live['edited'] = now
                 with self.lock:
                     bound['progress'] = live['progress']  # deleted after a restart, see clear_stale_progress
                 self.persist()
             elif now - live['edited'] >= PROGRESS_EVERY:
                 live['edited'] = now
-                self.edit(live['progress'], '⏳ 运行中 · %s' % elapsed(now - live['started']))
+                self.edit(live['progress'], '⏳ 运行中 · %s' % elapsed(now - live['started']), live.get('progress_buttons'))
         elif live.get('progress'):
             live.setdefault('idle_since', now)
             if now - live['idle_since'] >= NO_REPLY_GRACE:

@@ -98,11 +98,16 @@ class BridgeTest(unittest.TestCase):
         return self.fake.wait(find, what='button ' + label)
 
     def new_topic(self, nickname=''):
+        """Safe to call more than once in a test: it waits for this /new's prompt, topic and greeting."""
+        asks, made = len(self.fake.sent('sendMessage', 0)), len(self.fake.sent('createForumTopic'))
+        bound = {p['message_thread_id'] for p in self.fake.sent('sendMessage') if p.get('message_thread_id') and '已连接' in p['text']}
         self.fake.message('/new ' + nickname if nickname else '/new')
-        self.fake.press(self.button('Claude'))
-        topic = self.fake.wait(lambda: self.fake.sent('createForumTopic'), what='topic')[-1]
+        prompt = self.fake.wait(lambda: next((p for p in self.fake.sent('sendMessage', 0)[asks:] if self.fake.buttons(p)), None), what='prompt')
+        self.fake.press(next(b['callback_data'] for b in self.fake.buttons(prompt) if b['text'] == 'Claude'))
+        topic = self.fake.wait(lambda: self.fake.sent('createForumTopic')[made:], what='topic')[-1]
         thread = self.fake.wait(lambda: next((p['message_thread_id'] for p in self.fake.sent('sendMessage')
-                                              if p.get('message_thread_id') and '已连接' in p['text']), None), what='bound')
+                                              if p.get('message_thread_id') and '已连接' in p['text']
+                                              and p['message_thread_id'] not in bound), None), what='bound')
         self.assertTrue(topic['name'].startswith('Claude · '))
         return thread
 
@@ -148,9 +153,18 @@ class BridgeTest(unittest.TestCase):
     def test_closed_session_ends_the_topic(self):
         thread = self.new_topic('tg-gone')
         subprocess.run([REAL_TMUX, '-L', self.socket, 'kill-session', '-t', '=tg-gone'], check=True)
-        self.wait_text('会话已结束', thread)
-        self.fake.message('还在吗', thread=thread)
-        self.wait_text('这个话题的会话已结束', thread)
+        # Closed elsewhere: the topic is deleted, as /close does.
+        self.fake.wait(lambda: [p for p in self.fake.sent('deleteForumTopic') if p['message_thread_id'] == thread], what='deleted')
+        self.assertTrue(self.bridge.topic(thread)['closed'])
+        time.sleep(2.5)
+        self.assertEqual(len(self.fake.sent('deleteForumTopic')), 1)
+        # Where Telegram would not delete it, it says the session ended.
+        other = self.new_topic('tg-gone2')
+        self.fake.fail['deleteForumTopic'] = [(400, 'Bad Request: not enough rights')]
+        subprocess.run([REAL_TMUX, '-L', self.socket, 'kill-session', '-t', '=tg-gone2'], check=True)
+        self.wait_text('会话已结束', other)
+        self.fake.message('还在吗', thread=other)
+        self.wait_text('这个话题的会话已结束', other)
 
     def test_never_types_into_a_shell(self):
         name = server.create_session(server.SHELL_ONLY, 'tg-shell')
@@ -333,6 +347,9 @@ class BridgeTest(unittest.TestCase):
         self.assertIn('<pre>', self.wait_text('bypass permissions', thread))
         self.fake.message('慢一点', thread=thread)
         self.wait_text('⏳ 运行中', thread)
+        before = len(self.texts(thread))
+        self.fake.press(self.button('看屏幕', thread), thread=thread)
+        self.fake.wait(lambda: any('<pre>' in t for t in self.texts(thread)[before:]), what='screen from the button')
         self.fake.message('/cancel', thread=thread)
         self.wait_text('已按 Esc', thread)
         self.fake.wait(lambda: any('没有新的答复' in p['text'] for p in self.fake.sent('editMessageText')), what='no reply')
