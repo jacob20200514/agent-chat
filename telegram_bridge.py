@@ -23,6 +23,7 @@ import traceback
 import queue
 from pathlib import Path
 
+import model_catalogs
 import push_badge
 import reply_status
 import telegram_api
@@ -63,9 +64,10 @@ HINT = '（来自 Telegram。要回传文件，就在答复里单独一行写 [[
 HELP_MAIN = ('<b>Agent Chat</b>\n'
              '/new [昵称] 新建 Agent 会话（一个话题一个会话）\n'
              '/sessions 列出正在运行的会话，在 TG 里打开\n'
+             '/usage 看 Claude、Codex 剩余额度\n'
              '在话题里直接说话就是发给那个 Agent；文字、语音、图片、文件都可以。')
 HELP_TOPIC = ('/cancel 打断（按 Esc）\n/clear 开新对话\n/screen 看终端最后 %d 行\n'
-              '/model 切模型 · /effort 切档位（只改这个会话）\n/close 关掉这个会话' % SCREEN_LINES)
+              '/model 切模型 · /effort 切档位（只改这个会话）\n/usage 看剩余额度\n/close 关掉这个会话' % SCREEN_LINES)
 MENU_KEYS = [['1', '2', '3', '4', '5'], ['Up', 'Down', 'Space', 'Enter', 'Escape']]
 KEY_LABELS = {'Up': '↑', 'Down': '↓', 'Space': '空格', 'Enter': '回车', 'Escape': 'Esc'}
 
@@ -269,7 +271,7 @@ class Bridge:
         try:
             commands = [{'command': c, 'description': d} for c, d in (
                 ('new', '新建 Agent 会话'), ('sessions', '正在运行的会话'), ('cancel', '打断（Esc）'),
-                ('clear', '开新对话'), ('screen', '看终端最后几行'), ('model', '切模型'), ('effort', '切档位'),
+                ('clear', '开新对话'), ('screen', '看终端最后几行'), ('model', '切模型'), ('effort', '切档位'), ('usage', '看剩余额度'),
                 ('close', '关掉这个会话'), ('help', '用法'))]
             self.client.call('setMyCommands', {'commands': commands, 'scope': {'type': 'all_private_chats'}})
         except telegram_api.TelegramError as exc:
@@ -387,6 +389,8 @@ class Bridge:
             return self.offer_agents(thread, args, into=free)
         if name == 'sessions':
             return self.list_sessions(thread, into=free)
+        if name == 'usage':
+            return self.show_usage(thread, bound if live else None)
         if thread is None:
             return self.notice(None, '这里只有 /new、/sessions、/help；跟 Agent 说话请到它的话题里。')
         if not live:
@@ -442,6 +446,49 @@ class Bridge:
         tail = '\n'.join(text.split('\n')[-SCREEN_LINES:]) or '（屏幕是空的）'
         markup, _ = telegram_format.code_blocks(tail.split('\n'), '')[-1]
         return self.say(thread, markup)
+
+    def show_usage(self, thread, bound):
+        """Remaining subscription quota as the page's 额度 sheet shows it: for the topic's agent (Pi on the
+        Codex provider uses Codex's), or Claude and Codex outside a session."""
+        agents = ['claude', 'codex']
+        if bound:
+            session = self.current(bound)
+            agent = bound['agent']
+            if agent == 'codebuddy':
+                return self.notice(thread, 'CodeBuddy 没有接入额度查询（网页上也没有）。')
+            if agent == 'pi':
+                shown = dict(session)
+                self.host.update_agent_status(shown, self.host.clean(self.host.capture(session['name'])))
+                self.host.update_pi_turn(shown)
+                provider = shown.get('model_provider')
+                if provider != 'openai-codex':
+                    return self.notice(thread, 'Pi 当前模型提供方「%s」没有接入额度查询。' % provider if provider
+                                       else '没认出 Pi 当前模型的提供方，没查额度。')
+            agents = ['codex' if agent == 'pi' else agent]
+        message_id = self.say(thread, '正在读取额度…')
+        self.edit(message_id, '\n\n'.join(self.usage_text(agent) for agent in agents))
+
+    def usage_text(self, agent):
+        title = 'Codex' if agent == 'codex' else 'Claude'
+        reader = model_catalogs.codex_usage if agent == 'codex' else model_catalogs.claude_usage
+        try:
+            data = reader(self.host.AGENTS[agent]['command'], Path.home())
+        except RuntimeError as exc:  # the readers' messages are written for users
+            return '<b>%s 额度</b>：没读到（%s）' % (title, telegram_format.escape(str(exc)[:200]))
+        account = data.get('account_label')
+        lines = ['<b>%s 账号额度</b>%s' % (title, '（%s）' % telegram_format.escape(account) if account else '')]
+        now = self.clock()
+        for window in data['windows']:
+            minutes = window['minutes']
+            span = ('%d 天' % (minutes // 1440) if minutes % 1440 == 0 else
+                    '%d 小时' % (minutes // 60) if minutes % 60 == 0 else '%d 分钟' % minutes)
+            left = ('%.1f' % min(100, max(0, 100 - window['used']))).rstrip('0').rstrip('.')
+            lines.append('• %s额度：剩余 <b>%s%%</b> · %s' % (span, left, reset_text(window.get('reset_at'), now)))
+        if not data['windows']:
+            lines.append('暂无订阅额度数据。')
+        if agent == 'codex':
+            lines.append('剩余重置 %d 次' % data['reset_count'] if data.get('reset_count') is not None else '重置次数未返回')
+        return '\n'.join(lines)
 
     def offer_options(self, thread, bound, kind):
         session = self.current(bound)
@@ -1057,6 +1104,20 @@ class Bridge:
                 self.call('sendDocument', params, files={'document': (name, data)}, timeout=120)
             else:
                 self.notice(thread, '%s 没发出去（%s）。' % (name, exc.kind))
+
+
+def reset_text(reset_at, now):
+    """The page's usageResetText, in Python."""
+    if type(reset_at) not in (int, float) or reset_at <= 0:
+        return '刷新时间未提供'
+    if reset_at <= now:
+        return '已到刷新时间'
+    minutes = int((reset_at - now) // 60)
+    if minutes == 0:
+        return '距离刷新不足 1 分钟'
+    parts = [('%d 天' % (minutes // 1440)) if minutes // 1440 else '', ('%d 小时' % (minutes // 60 % 24)) if minutes // 60 % 24 else '',
+             ('%d 分钟' % (minutes % 60)) if minutes % 60 else '']
+    return '距离刷新 ' + ' '.join(part for part in parts if part)
 
 
 def where(exc):

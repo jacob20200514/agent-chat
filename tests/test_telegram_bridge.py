@@ -309,6 +309,24 @@ class BridgeTest(unittest.TestCase):
             time.sleep(2.5)
             self.assertEqual(len(self.fake.sent('createForumTopic')), 2)
 
+    def test_usage_for_the_topic_agent_and_everywhere(self):
+        now = time.time()
+        claude = {'windows': [{'minutes': 300, 'used': 38, 'reset_at': now + 3 * 3600 + 125}],
+                  'account_label': 'ab***@example.com'}
+        codex = {'windows': [{'minutes': 10080, 'used': 12.5, 'reset_at': now + 2 * 86400 + 630}], 'reset_count': 2}
+        with patch.object(telegram_bridge.model_catalogs, 'claude_usage', lambda command, cwd: claude), \
+                patch.object(telegram_bridge.model_catalogs, 'codex_usage', lambda command, cwd: codex):
+            thread = self.new_topic('tg-usage')
+            self.fake.message('/usage', thread=thread)
+            done = self.fake.wait(lambda: next((p['text'] for p in self.fake.sent('editMessageText') if '账号额度' in p['text']), None),
+                                  what='usage')
+            self.assertEqual(done, '<b>Claude 账号额度</b>（ab***@example.com）\n• 5 小时额度：剩余 <b>62%</b> · 距离刷新 3 小时 2 分钟')
+            self.fake.message('/usage')
+            both = self.fake.wait(lambda: next((p['text'] for p in self.fake.sent('editMessageText') if 'Codex 账号额度' in p['text']), None),
+                                  what='usage everywhere')
+            self.assertIn('<b>Claude 账号额度</b>', both)
+            self.assertIn('• 7 天额度：剩余 <b>87.5%</b> · 距离刷新 2 天 10 分钟\n剩余重置 2 次', both)
+
     def test_screen_and_cancel(self):
         thread = self.new_topic('tg-cancel')
         self.fake.message('/screen', thread=thread)
