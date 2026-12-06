@@ -222,6 +222,24 @@ class VoiceAPI(unittest.TestCase):
             self.assertEqual(self.send(text='1', voice_session={'agent': 'claude', 'created': 123})[1]['code'], 'VOICE_CHOICE_OPEN')
             send.assert_not_called()
 
+    def test_voice_does_not_answer_the_codebuddy_model_menu(self):
+        # CodeBuddy 2.187's /model menu as captured on 2026-12-06: a Telegram voice message typed into it was
+        # lost and its Enter applied the highlighted model.
+        menu = (' Select Model  Global   Session   (Tab to switch)\n'
+                " Switch model for this session only (won't persist).\n\n"
+                '   Model                    Cost       Reasoning\n'
+                '   hy4flash-free            0.00x      High\n'
+                ' ❯ minimax-m4               0.35x    ← High →\n'
+                '   deepseek-v4.1-flash ✔    0.11x      Max\n\n'
+                ' ╭' + '─' * 96 + '╮\n │ MiniMax-M4' + ' ' * 86 + '│\n ╰' + '─' * 96 + '╯\n\n'
+                ' Enter to apply model · ←/→ reasoning effort · Tab to switch scope · Esc to exit\n')
+        live = {'name': 'demo', 'agent': 'codebuddy', 'created': 123, 'state': 'unknown', 'dead': False, '_agent_process': (700, 50)}
+        with patch.object(self.server, 'find_session', return_value=live), \
+                patch.object(self.server, 'screen', return_value=menu), \
+                patch.object(self.server, 'send_text') as send:
+            self.assertEqual(self.send(text='说清楚', voice_session={'agent': 'codebuddy', 'created': 123})[1]['code'], 'VOICE_CHOICE_OPEN')
+            send.assert_not_called()
+
     def test_busy_upload_does_not_block_other_requests(self):
         self.configure('print(1)')
         start = threading.Event()

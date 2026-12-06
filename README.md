@@ -59,7 +59,7 @@ git clone https://github.com/jacob20200514/Agent-chat.git ~/agent-chat
 - 同一会话同一时刻只处理一个写操作；每条消息带编号，断线重试不会重复发送。
 - 发图片和文件：Agent 会话的输入框左边有回形针按钮（Shell 会话没有），可多选，任何类型的文件都行；选好的在输入框上方显示，图片是缩略图、其他文件显示文件名，点 ✕ 移除。点发送时先把它们传到这台 Mac（只有你能读）再发出消息：你写的文字（或按住说话转写的文字）后面每个一行「图片：路径」或「文件：路径」，没写文字时开头是「请看图片」（全是图片时）或「请看文件」。PNG、JPG、GIF、WebP 按文件内容认作图片，存为 `~/.agent-chat/uploads/日期/时分秒-随机.扩展名`，Agent 用自己的读文件或看图工具打开（Claude、Pi 用读文件，Codex、CodeBuddy 用看图工具），能不能看懂取决于当前模型是否支持图片；其他文件（包括 HEIC 照片）保留原文件名，存为 `时分秒-随机-原文件名`（字母、数字、`.`、`_`、`-` 以外的字符换成 `_`），Agent 用自己的工具读取。单个不超过 20 MB，空文件不收。超过 30 天的日期文件夹在下次上传时删除。你的气泡里只显示路径文字。
 - 会话里跑的是 Shell 而不是 Agent 时，输入框发的文字直接敲进 Shell 并回车执行。切模型、切档位、新对话只对 Agent 会话可用。
-- Claude、Codex 和 CodeBuddy 的网页 Model / Effort 走各自 CLI 菜单的会话内切换。CodeBuddy 的 Effort 会改全局默认（页面上有提示）。在终端直接操作时，以 CLI 菜单标注的会话内与全局保存方式为准。
+- Claude、Codex 和 CodeBuddy 的网页 Model / Effort 走各自 CLI 菜单的会话内切换。CodeBuddy 的 Effort 会改全局默认（页面上有提示）。CodeBuddy 正在回答时不能切模型（它会打开菜单但不认回车），网页和 Telegram 会直接提示等这轮答完再切；所选档位当前模型不支持时如实报错，不显示已切换。在终端直接操作时，以 CLI 菜单标注的会话内与全局保存方式为准。
 - 打开 Model 时，Codex 通过本机 App Server、Claude 通过 Agent SDK、CodeBuddy 通过本机 ACP 读取模型。读取失败可关闭菜单后重试。Codex 的 Effort 也自动读取，Claude 和 CodeBuddy 的 Effort 选项来自 `models.json`。
 - Pi 的 Model 和 Effort 在网页弹窗里直接点选，选项和当前值来自该会话的原生菜单；取消会退出菜单。切换只对当前会话生效，不改默认值。有草稿或 Pi 正在工作时，不会把切换命令发进对话。
 - 「运行中 / 空闲」优先用 CLI 自己的记录：Claude 读会话登记文件 `~/.claude/sessions/<pid>.json` 的状态（等你确认或打开菜单时算空闲），Codex 读当前对话记录里这一轮的开始与完成/中断事件。读不到时（旧版本、CodeBuddy、Pi）看屏幕：Pi 看输入框边框上的转圈，CodeBuddy 和 Claude 看输入框上方带计时的状态行（下面挂着提示或待办也算），Codex 看「Working (时长 •」一行；窄窗格把「esc to interrupt」截掉也能认出。CodeBuddy 被打断时对话记录不写结束标记，所以不用它的记录判断。

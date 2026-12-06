@@ -102,6 +102,49 @@ class AgentLiveStatus(unittest.TestCase):
         wait_for.assert_called_with('codebuddy-test', 'Switched this session to', after='> /model')
         remember.assert_called_once_with('codebuddy-test', model='deepseek-v4.1-flash')
 
+    def test_codebuddy_model_switch_is_refused_while_it_answers(self):
+        # CodeBuddy 2.187 opens the menu mid-answer but ignores its Enter (live pane, 2026-12-06).
+        rule = '─' * 100
+        working = ('✷ Sending… (6s · running Bash · ⚒ 11 tokens)\n\n' + rule + '\n>  \n' + rule + '\n'
+                   'hy4flash-free high · ← for agents       ⏵⏵ bypass permissions on (⇧tab to cycle)\n')
+        session = {'agent': 'codebuddy', 'state': 'busy', 'name': 'codebuddy-test'}
+        with (patch.object(self.server, 'screen', return_value=working),
+              patch.object(self.server, 'model_options') as options,
+              patch.object(self.server, 'slash') as slash):
+            with self.assertRaisesRegex(RuntimeError, '正在回答'):
+                self.server.set_model(session, 'hy4flash')
+        options.assert_not_called()
+        slash.assert_not_called()
+
+    def test_codebuddy_menu_is_closed_when_the_switch_is_not_confirmed(self):
+        session = {'agent': 'codebuddy', 'state': 'idle', 'name': 'codebuddy-test'}
+        choices = [{'id': 'hy4flash', 'label': 'hy4flash'}]
+        with (patch.object(self.server, 'model_options', return_value={'models': choices}),
+              patch.object(self.server, 'slash'),
+              patch.object(self.server, 'wait_for', side_effect=['Select Model', 'this session only', RuntimeError('timeout')]),
+              patch.object(self.server, 'screen', return_value='Select Model\nthis session only'),
+              patch.object(self.server, 'walk_to'),
+              patch.object(self.server, 'remember') as remember,
+              patch.object(self.server, 'send_keys') as keys):
+            with self.assertRaisesRegex(RuntimeError, '已关掉模型菜单'):
+                self.server.set_model(session, 'hy4flash')
+        self.assertEqual([call.args for call in keys.call_args_list],
+                         [('codebuddy-test', 'Enter'), ('codebuddy-test', 'Escape')])
+        remember.assert_not_called()
+
+    def test_codebuddy_effort_the_model_lacks_is_reported(self):
+        session = {'agent': 'codebuddy', 'state': 'idle', 'name': 'codebuddy-test'}
+        refused = '> /effort max \n  └ max is not supported by the current model. Supported: high. (or ultracode).\n'
+        with (patch.object(self.server, 'slash'),
+              patch.object(self.server, 'wait_for', return_value=refused),
+              patch.object(self.server, 'remember') as remember):
+            with self.assertRaisesRegex(RuntimeError, 'not supported by the current model'):
+                self.server.set_effort(session, 'max')
+            remember.assert_not_called()
+            with patch.object(self.server, 'wait_for', return_value='  └ Model reasoning effort set to high.'):
+                self.server.set_effort(session, 'high')
+            remember.assert_called_once_with('codebuddy-test', effort='high')
+
     def test_claude_credits_prompt_leaves_the_current_model_unchanged(self):
         session = {'agent': 'claude', 'state': 'idle', 'name': 'claude-test'}
         choices = [{'id': 'claude-fable-5-1', 'label': 'Fable 5.1'}]

@@ -707,7 +707,9 @@ def choice_menu(text):
     is on screen or the cursor sits on a numbered option. Only the bottom of the pane is read. Callers that
     have the raw pane also check input_box_open()."""
     tail = text.rstrip().splitlines()[-20:]
-    hint = any(re.search(r'enter to select|esc to cancel|escape/ctrl\+c cancel', line, re.I) for line in tail)
+    # CodeBuddy's /model menu ends in "Enter to apply model · ... · Esc to exit"; missed, a Telegram message went
+    # into the open menu and its Enter applied the model instead (2026-12-06).
+    hint = any(re.search(r'enter to select|esc to cancel|esc to exit|escape/ctrl\+c cancel', line, re.I) for line in tail)
     cursor = any(re.search(r'[❯›]\s*\d+\.\s', line) for line in tail)
     return hint or cursor
 
@@ -1055,6 +1057,10 @@ def model_options(session):
 
 def set_model(session, model):
     name, agent = session['name'], session['agent']
+    # CodeBuddy 2.187 opens its model menu mid-answer but ignores Enter there, so the menu stayed open
+    # (2026-12-06). Claude and Codex switch mid-answer; Pi is refused in slash().
+    if agent == 'codebuddy' and busy(screen(name), agent):
+        raise RuntimeError('CodeBuddy 正在回答，回答中切不了模型；等这轮答完再切')
     options = model_options(session)
     option = next((m for m in options['models'] if m['id'] == model), None)
     if not option:
@@ -1107,11 +1113,18 @@ def set_model(session, model):
         walk_to(name, label, pattern=literal + r'(?=\s|$)')
         send_keys(name, 'Enter')
         switched = r'Switched this session to'
-        reply = wait_for(name, switched + r'|Select Reasoning Level', after='> /model')
-        if 'Select Reasoning Level' in reply:
-            # CodeBuddy adds this step for some models. Apply its highlighted level in Session scope.
-            send_keys(name, 'Enter')
-            wait_for(name, switched, after='> /model')
+        try:
+            reply = wait_for(name, switched + r'|Select Reasoning Level', after='> /model')
+            if 'Select Reasoning Level' in reply:
+                # CodeBuddy adds this step for some models. Apply its highlighted level in Session scope.
+                send_keys(name, 'Enter')
+                wait_for(name, switched, after='> /model')
+        except RuntimeError:
+            # A menu left open takes the next message's Enter as its answer.
+            if re.search(r'Select Model|Select Reasoning Level', screen(name)):
+                send_keys(name, 'Escape')
+                raise RuntimeError('CodeBuddy 没有确认切换，已关掉模型菜单') from None
+            raise
     remember(name, model=model)
 
 
@@ -1152,6 +1165,15 @@ def set_effort(session, effort):
     else:
         # CodeBuddy has no session-only effort: this one is saved as its default (the page says so).
         slash(name, '/effort ' + option['id'])
+        # Each model takes only some levels; CodeBuddy answers the others with "max is not supported by the
+        # current model. Supported: high." and keeps the old level.
+        try:
+            reply = wait_for(name, r'reasoning effort set to|not supported', after='> /effort')
+        except RuntimeError:
+            raise RuntimeError('CodeBuddy 没有回应 /effort，请看一眼屏幕') from None
+        refused = re.search(r'\w[^\n]*not supported[^\n]*', reply)
+        if refused:
+            raise RuntimeError('没切：' + refused.group(0).strip())
     remember(name, effort=effort)
 
 
