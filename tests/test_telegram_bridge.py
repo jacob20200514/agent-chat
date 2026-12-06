@@ -161,6 +161,17 @@ class BridgeTest(unittest.TestCase):
         self.fake.message('still there?', thread=thread)
         self.wait_text('ECHO: still there?', thread)
 
+    def test_answered_limit_menu_is_closed(self):
+        # The same day: 2 in Claude's usage-limit menu did pick "continue automatically", but the menu message
+        # kept its buttons (the screen after it was taken for a menu) and the next taps typed 2s into the box.
+        thread = self.new_topic('tg-limit-menu')
+        self.fake.message('LIMITMENU', thread=thread)
+        self.wait_text('Agent 在等你选', thread)
+        self.fake.press(self.button('2', thread), thread=thread)
+        self.fake.wait(lambda: any('菜单已处理' in p['text'] for p in self.fake.sent('editMessageText')), what='menu closed')
+        box = [line for line in server.clean(server.screen('tg-limit-menu')).split('\n') if line.startswith('❯')][-1]
+        self.assertEqual(box.strip(), '❯')
+
     def test_closed_session_ends_the_topic(self):
         thread = self.new_topic('tg-gone')
         subprocess.run([REAL_TMUX, '-L', self.socket, 'kill-session', '-t', '=tg-gone'], check=True)

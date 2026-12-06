@@ -6,6 +6,7 @@ and a transcript (FAKE_HOME/.claude/projects/fake/<session>.jsonl). Bracketed pa
 a multi-line message arrives as one. A message is answered after WORK seconds with "ECHO: <message>", except:
   MENU      shows a pick-one list and waits for 1, 2 or Esc
   LIMIT     answers like Claude out of usage: the input box comes back with "· Esc to cancel" under it
+  LIMITMENU Claude's usage-limit menu; 2 picks "wait and continue automatically", which leaves LIMIT's screen
   REPLY:<x> answers with the text in the file named x
   QUIT      exits
 """
@@ -88,6 +89,16 @@ def answer(message):
                 'message': {'role': 'assistant', 'stop_reason': 'end_turn', 'content': [{'type': 'text', 'text': text}]}})
         status('idle')
         out('\n  ⎿  ' + text + '\n')
+        prompt(LIMITED)
+        return
+    elif command == 'LIMITMENU':
+        status('waiting')
+        out('\nWhat do you want to do?\n❯ 1. Stop and wait for limit to reset\n  2. Wait for limit to reset\n'
+            '  3. Upgrade your plan\n  4. Add funds to continue\n\nEnter to confirm · Esc to cancel\n')
+        while not read_key().startswith('2'):
+            pass
+        out('\x1b[8A\x1b[J  ⎿  Claude Code will continue automatically at Dec 11 at 6pm.\n')
+        status('idle')
         prompt(LIMITED)
         return
     elif command.startswith('REPLY:'):
