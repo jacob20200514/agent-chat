@@ -12,6 +12,8 @@ import reply_status
 STAMP = '2026-11-21T09:00:00Z'
 STAMP_MS = 1795251600000
 SID = '01234567-89ab-cdef-0123-456789abcdef'
+CODEX_LOGS = ('CREATE TABLE logs (id INTEGER PRIMARY KEY, ts INT, process_uuid TEXT, thread_id TEXT, target TEXT, '
+              'feedback_log_body TEXT)')
 
 
 def text(kind='text'):
@@ -147,7 +149,7 @@ class ReplyStatusTest(unittest.TestCase):
                            dict(type='event_msg', timestamp=STAMP, payload=dict(type='task_complete', turn_id='a',
                                                                                 last_agent_message='reply body'))])
         with sqlite3.connect(root / 'logs_2.sqlite') as db:
-            db.execute('CREATE TABLE logs (id INTEGER PRIMARY KEY, ts INT, process_uuid TEXT, thread_id TEXT)')
+            db.execute(CODEX_LOGS)
             db.executemany('INSERT INTO logs (ts, process_uuid, thread_id) VALUES (?, ?, ?)',
                            [(99, 'pid:99:old', SID), (100, 'pid:99:live', SID), (101, 'pid:99:live', 'sub'),
                             (102, 'pid:999:other', SID)])
@@ -158,6 +160,39 @@ class ReplyStatusTest(unittest.TestCase):
                          (reply_status.reply_status(f'codex:{SID}', ('a', STAMP, 'reply body')), False))
         self.assertEqual(reply_status.native_status('codex', (9, 100), self.home), (None, None))
         self.assertEqual(reply_status.native_status('codex', (99, 101), self.home), (None, None))
+
+    def test_codex_binding_skips_the_thread_shut_down_after_new_and_follows_a_resume(self):
+        """2026-12-07, Codex 0.172: a minute after /new the left thread's shutdown was its newest log record,
+        and the binding went back to it."""
+        root, left, current = self.home / '.codex', SID, '01a24efa-b5b7-7812-9ab1-89de4e130080'
+        root.mkdir()
+        threads = []
+        for thread, words in ((left, 'ALPHA'), (current, 'BRAVO')):
+            log = root / 'sessions' / f'rollout-2026-12-07T13-29-43-{thread}.jsonl'
+            self.journal(log, [dict(type='response_item', payload=dict(type='message', role='assistant', phase='final_answer',
+                                                                       content=[dict(type='output_text', text=words)])),
+                               dict(type='event_msg', timestamp=STAMP, payload=dict(type='task_complete', turn_id=words,
+                                                                                    last_agent_message=words))])
+            threads.append((thread, str(log), 'cli'))
+        with sqlite3.connect(root / 'state_5.sqlite') as db:
+            db.execute('CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, source TEXT)')
+            db.executemany('INSERT INTO threads VALUES (?, ?, ?)', threads)
+        handlers = 'codex_core::session::handlers'
+        loop = 'session_loop{thread_id=%s}' % left
+
+        def logged(*rows):
+            with sqlite3.connect(root / 'logs_2.sqlite') as db:
+                db.execute(CODEX_LOGS.replace('TABLE', 'TABLE IF NOT EXISTS'))
+                db.executemany('INSERT INTO logs (ts, process_uuid, thread_id, target, feedback_log_body) VALUES (100, ?, ?, ?, ?)',
+                               [('pid:99:live', *row) for row in rows])
+            return reply_status.native_status('codex', (99, 100), self.home, full=True)[0]['text']
+
+        self.assertEqual(logged((left, 'codex_core::session::turn', loop + ':submission_dispatch{otel.name="op.dispatch.turn_input"}')), 'ALPHA')
+        self.assertEqual(logged((current, 'codex_core::session::turn', 'turn')), 'BRAVO')
+        self.assertEqual(logged((left, 'codex_app_server::thread_state', 'clearing thread listener during thread-state teardown'),
+                                (left, handlers, loop + ':submission_dispatch{otel.name="op.dispatch.shutdown"}: Shutting down Codex instance'),
+                                (left, handlers, loop + ': Agent loop exited')), 'BRAVO')
+        self.assertEqual(logged((left, 'codex_core::shell_snapshot', 'app_server.request{otel.name="thread/resume"}')), 'ALPHA')
 
     def test_codex_binding_reads_a_wal_database_no_codex_process_holds_open(self):
         # Codex 0.172 keeps state_5.sqlite in WAL mode but opens it only briefly; after the last close SQLite
@@ -170,8 +205,8 @@ class ReplyStatusTest(unittest.TestCase):
                            dict(type='event_msg', timestamp=STAMP, payload=dict(type='task_complete', turn_id='a',
                                                                                 last_agent_message='reply body'))])
         for name, schema, rows in [
-                ('logs_2.sqlite', 'logs (id INTEGER PRIMARY KEY, ts INT, process_uuid TEXT, thread_id TEXT)',
-                 [(1, 100, 'pid:99:live', SID)]),
+                ('logs_2.sqlite', CODEX_LOGS.split(' TABLE ')[1],
+                 [(1, 100, 'pid:99:live', SID, None, None)]),
                 ('state_5.sqlite', 'threads (id TEXT PRIMARY KEY, rollout_path TEXT, source TEXT)', [(SID, str(log), 'cli')])]:
             db = sqlite3.connect(root / name)
             db.execute('PRAGMA journal_mode=WAL')
@@ -204,6 +239,39 @@ class ReplyStatusTest(unittest.TestCase):
                                  (reply_status.reply_status(f'{agent}:{SID}'), None))
                 self.assertEqual(reply_status.native_status(agent, (98, 199), self.home), (None, None))
                 self.assertEqual(reply_status.native_status(agent, (99, 201), self.home), (None, None))
+
+    def test_codebuddy_follows_its_process_traces_to_the_conversation_after_clear(self):
+        """2026-12-07: after /clear CodeBuddy 2.187 answered into a new transcript while its registry still
+        named the old one, and Telegram reported each later turn as ending without a reply."""
+        root, cleared = self.home / '.codebuddy', '01a24eaf-cd78-72ca-a3f4-7d3b6070d420'
+        (root / 'sessions').mkdir(parents=True)
+        (root / 'sessions/99.json').write_text(json.dumps(dict(pid=99, kind='interactive', sessionId=SID, startedAt=200000)))
+
+        def answered(session, words):
+            reply = dict(type='message', role='assistant', id=words, status='completed',
+                         content=[dict(type='output_text', text=words)])
+            self.journal(root / 'projects/Users-someone' / f'{session}.jsonl', [reply, dict(type='turn-metrics', timestamp=STAMP_MS)])
+
+        def trace(name, session, started, kind='main', purpose='conversation', end='\n'):
+            folder = root / 'traces/99'
+            folder.mkdir(parents=True, exist_ok=True)
+            agent = dict(kind=kind, name='cli' if kind == 'main' else purpose, sessionId=session, purpose=purpose)
+            (folder / f'trace_{name}.jsonl').write_text(json.dumps(dict(type='trace_start', trace=dict(agent=agent, startedAt=started))) + end)
+
+        def status():
+            return reply_status.native_status('codebuddy', (99, 199), self.home, full=True)[0]
+
+        answered(SID, 'before clear')
+        answered(cleared, 'after clear')
+        self.assertEqual(status()['text'], 'before clear')  # no turn traced yet: the registry's session
+        trace('a', SID, '1970-01-01T00:03:30.000Z')
+        trace('b', cleared, '1970-01-01T00:03:00.000Z')  # an earlier process with pid 99 had this conversation
+        self.assertEqual(status()['text'], 'before clear')
+        trace('c', cleared, '1970-01-01T00:04:00.000Z', end='')  # created, first record not finished
+        trace('d', SID, '1970-01-01T00:05:00.000Z', kind='auxiliary', purpose='prompt_suggestion')
+        self.assertEqual(status()['text'], 'before clear')
+        trace('c', cleared, '1970-01-01T00:04:00.000Z')
+        self.assertEqual(status(), reply_status.reply_status(f'codebuddy:{cleared}', ('after clear', STAMP_MS, 'after clear', None, 'after clear')))
 
 
     def test_claude_turn_state_comes_from_its_registry_status(self):

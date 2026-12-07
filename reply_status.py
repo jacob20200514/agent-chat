@@ -248,9 +248,16 @@ def bound_codex_transcript(root, pid, started):
         return None, None
     pids = codex_worker_pids(pid)
     process_filter = ' OR '.join('process_uuid GLOB ?' for _ in pids)
+    # A thread the user left with /new, /clear or /resume is shut down about a minute later, and the shutdown is
+    # logged under that thread, so it was the latest again and the page and Telegram went back to the old
+    # conversation (0.172, 2026-12-07). A thread whose last record is its shutdown is not the one on screen;
+    # one resumed after it has later records.
     with read_codex_database(logs) as db:
         candidates = db.execute(f'''SELECT thread_id FROM logs WHERE ts >= ? AND thread_id IS NOT NULL
-          AND ({process_filter}) GROUP BY thread_id ORDER BY max(id) DESC''',
+          AND ({process_filter}) GROUP BY thread_id
+          HAVING max(id) > coalesce(max(CASE WHEN target = 'codex_core::session::handlers' AND (feedback_log_body
+            LIKE '%op.dispatch.shutdown%' OR feedback_log_body LIKE '%Agent loop exited%') THEN id END), 0)
+          ORDER BY max(id) DESC''',
                                 (started, *(f'pid:{p}:*' for p in pids))).fetchall()
     if not candidates:
         return None, None
@@ -267,6 +274,48 @@ def bound_codex_transcript(root, pid, started):
             if path.is_relative_to((root / 'sessions').resolve()) and path.name.endswith(f'-{thread}.jsonl'):
                 return thread, path
     return None, None
+
+
+codebuddy_traces = {}
+
+
+def codebuddy_conversation(folder, started):
+    """The conversation a CodeBuddy process is in now, or None before its first traced turn. Its registry keeps
+    the session the process started with: /clear starts another transcript and leaves the registry as it was
+    (2.187, 2026-12-07; Telegram then read the old transcript and reported every later turn as one without a
+    reply). Each turn the process runs is traced under traces/<pid>, and the main conversation trace names the
+    session. The folder only gains files, so each call reads just the first line of trace files it has not seen."""
+    try:
+        listed = folder.stat().st_mtime_ns
+    except FileNotFoundError:
+        return None
+    known, latest, stamp = codebuddy_traces.get(folder, ({}, None, None))
+    if stamp == listed:
+        return latest
+    known, complete = dict(known), True  # other threads may be reading the cached one
+    for path in folder.glob('trace_*.jsonl'):
+        if path.name in known:
+            continue
+        with path.open('rb') as trace:
+            line = trace.readline()
+        if not line.endswith(b'\n'):
+            complete = False  # created but its first record not written yet: read it again next call
+            continue
+        try:
+            record = json.loads(line).get('trace')
+        except (UnicodeError, ValueError, AttributeError):
+            record = None
+        role = record.get('agent') if isinstance(record, dict) else None
+        main = isinstance(role, dict) and role.get('kind') == 'main' and role.get('purpose') == 'conversation'
+        known[path.name] = (millis(record.get('startedAt')), role.get('sessionId')) if main else None
+    # A trace from before this process started belongs to an earlier process that had the same pid.
+    turns = [turn for turn in known.values() if turn and turn[0] and turn[0] >= started * 1000
+             and isinstance(turn[1], str) and SESSION_ID.fullmatch(turn[1])]
+    latest = max(turns)[1] if turns else None
+    if len(codebuddy_traces) >= 64:
+        codebuddy_traces.clear()
+    codebuddy_traces[folder] = (known, latest, listed if complete else None)
+    return latest
 
 
 def native_status(agent, process, home, full=False):
@@ -289,6 +338,8 @@ def native_status(agent, process, home, full=False):
                 return None, None
             if agent == 'claude':
                 working = CLAUDE_WORKING.get(registry.get('status'))
+            else:
+                session = codebuddy_conversation(root / 'traces' / str(pid), started) or session
             matches = list((root / 'projects').glob(f'*/{session}.jsonl'))
             if len(matches) > 1:
                 return None, working
