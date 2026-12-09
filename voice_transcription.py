@@ -10,10 +10,12 @@ import time
 import wave
 
 MAX_BYTES = 8 * 1024 * 1024
-MAX_SECONDS = 120
 SAMPLE_RATE = 16000
 UPLOAD_TIMEOUT = 30
 TRANSCRIBE_TIMEOUT = 45
+# Recordings have no length limit, so the deadline grows with the decoded audio. Measured on this Mac: an 8-minute
+# recording took 44 s (2026-12-09); half a second per second of audio leaves room for a busy machine.
+TIMEOUT_PER_AUDIO_SECOND = 0.5
 
 
 class VoiceError(Exception):
@@ -72,21 +74,18 @@ def transcribe(data, config):
         source = Path(directory) / 'recording'
         wav = Path(directory) / 'speech.wav'
         source.write_bytes(data)
-        # Limit actual decoded audio, even for WebM with no duration or a forged duration.
-        # Decode a few extra frames to distinguish a recording at the limit from a longer one.
+        # The decoded audio, not a container's (possibly missing or forged) duration, sets the deadline.
         demuxer_args = ['-enable_drefs', '0'] if fmt == 'mov' else []
         rc, _ = run([ffmpeg, '-nostdin', '-loglevel', 'error', '-xerror', '-protocol_whitelist', 'file',
                      '-f', fmt, *demuxer_args, '-threads', '1', '-i', str(source), '-map', '0:a:0',
-                     '-ac', '1', '-ar', str(SAMPLE_RATE), '-t', str(MAX_SECONDS + 0.02),
-                     '-c:a', 'pcm_s16le', str(wav)], deadline)
+                     '-ac', '1', '-ar', str(SAMPLE_RATE), '-c:a', 'pcm_s16le', str(wav)], deadline)
         if rc:
             raise VoiceError(422, 'VOICE_DECODE', '无法读取这段录音，请重新录制。')
         with wave.open(str(wav), 'rb') as audio:
             frames = audio.getnframes()
-        if frames > SAMPLE_RATE * MAX_SECONDS:
-            raise VoiceError(413, 'VOICE_DURATION', '录音不能超过 120 秒。')
         if not frames:
             raise VoiceError(422, 'VOICE_EMPTY', '没有听到语音，请重新录制。')
+        deadline = time.monotonic() + TRANSCRIBE_TIMEOUT + frames / SAMPLE_RATE * TIMEOUT_PER_AUDIO_SECOND
         rc, stdout = run([*command, str(wav)], deadline)
         if rc:
             raise VoiceError(503, 'VOICE_ENGINE', '本地转写暂不可用，请稍后重试或直接打字。')

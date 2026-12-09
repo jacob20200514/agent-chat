@@ -170,13 +170,13 @@ class VoiceAPI(unittest.TestCase):
                              (200, {'text': 'Termius 和 tmux'}))
         self.assertEqual(sorted(p.name for p in Path(self.home).iterdir()), ['auth.json', 'transcription.json'])
 
-    def test_decoded_duration_and_silence(self):
-        self.configure('print(1)')
-        audio = self.audio('webm', 2)
-        with patch.object(voice, 'MAX_SECONDS', 1):
-            self.assertEqual(self.request(audio)[1]['code'], 'VOICE_DURATION')
+    def test_long_recording_gets_a_longer_deadline_and_silence_is_refused(self):
+        # No length limit since 2026-12-09 (130 seconds was refused before); the deadline grows with the audio.
+        self.configure('import time; time.sleep(2); print("长录音")')
+        with patch.object(voice, 'TRANSCRIBE_TIMEOUT', 1):
+            self.assertEqual(self.request(self.audio('webm', 130)), (200, {'text': '长录音'}))
         self.configure('pass')
-        self.assertEqual(self.request(audio)[1]['code'], 'VOICE_EMPTY')
+        self.assertEqual(self.request(self.audio('webm', 2))[1]['code'], 'VOICE_EMPTY')
 
     def test_timeout_cleans_private_files_and_releases_slot(self):
         audio = self.audio('mp4')

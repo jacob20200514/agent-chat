@@ -217,16 +217,23 @@ class BridgeTest(unittest.TestCase):
 
     @unittest.skipUnless(os.path.exists(FFMPEG), 'needs ffmpeg')
     def test_voice_message_is_transcribed_and_sent(self):
+        # No length limit: a 130-second voice note was refused before 2026-12-09. Its transcript, longer than one
+        # Telegram message, is echoed in pieces.
         thread = self.new_topic('tg-voice')
         ogg = self.root / 'voice.ogg'
-        subprocess.run([FFMPEG, '-loglevel', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1',
+        subprocess.run([FFMPEG, '-loglevel', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=130',
                         '-c:a', 'libopus', '-y', str(ogg)], check=True)
         engine = self.root / 'engine.py'
-        engine.write_text('import sys, wave\nwave.open(sys.argv[1]).getnframes()\nprint("语音里的话")\n')
+        engine.write_text('import sys, wave\nwave.open(sys.argv[1]).getnframes()\n'
+                          'print("语音里的话\\n" + ("长句子" * 30 + "\\n") * 50)\n')
         (self.data / 'transcription.json').write_text(json.dumps({'ffmpeg': FFMPEG, 'command': [os.path.realpath(sys.executable), str(engine)]}))
         self.fake.files['files/v1'] = ogg.read_bytes()
-        self.fake.message(thread=thread, voice={'file_id': 'v1', 'file_size': ogg.stat().st_size, 'duration': 1})
+        self.fake.message(thread=thread, voice={'file_id': 'v1', 'file_size': ogg.stat().st_size, 'duration': 130})
         self.wait_text('🎤 语音里的话', thread)
+        start = next(i for i, text in enumerate(self.texts(thread)) if text.startswith('🎤'))
+        pieces = self.fake.wait(lambda: self.texts(thread)[start:start + 2] if len(self.texts(thread)) > start + 1 else None,
+                                what='second piece')
+        self.assertEqual(''.join(pieces).count('长句子'), 1500)
         self.assertIn('语音里的话', self.wait_text('ECHO:', thread))
 
     def test_agent_sends_files_and_secrets_are_refused(self):

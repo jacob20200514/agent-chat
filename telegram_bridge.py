@@ -243,10 +243,15 @@ class Bridge:
         return {'text': label, 'callback_data': key}
 
     def notice(self, thread, text, reply_to=None):
-        try:
-            return self.say(thread, telegram_format.escape(text), reply_to=reply_to)
-        except telegram_api.TelegramError:
-            return None
+        """Plain text; one longer than a message (a long voice transcript) goes out in several."""
+        first = None
+        for markup, _ in telegram_format.split_long([(telegram_format.escape(text), text)]):
+            try:
+                sent = self.say(thread, markup, reply_to=reply_to)
+            except telegram_api.TelegramError:
+                break
+            first = first or sent
+        return first
 
     # ---- receiving ----------------------------------------------------------------------------------
 

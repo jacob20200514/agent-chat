@@ -419,7 +419,7 @@ function leaveComposer() {
   leaveVoicePage();
 }
 
-const VOICE_SECONDS = 120, VOICE_BYTES = 8 * 1024 * 1024;
+const VOICE_BYTES = 8 * 1024 * 1024;  // about 17 minutes at 64 kbps
 const mic = $('mic'), holdToTalk = $('voice-hold');
 // Availability changes what is shown, not the user's saved choice.
 let voicePreferred = false, voiceMode = false;
@@ -477,7 +477,7 @@ function renderVoice() {
     document.body.classList.toggle('voice-full', voiceFull);
     if (stick) log.scrollTop = log.scrollHeight;
   }
-  const held = phase === 'recording' || phase === 'limit';
+  const held = phase === 'recording';
   holdToTalk.classList.toggle('listening', held);
   holdToTalk.classList.toggle('discard', !!job?.discard);
   const busy = sending || ['finishing', 'sending', 'retrying', 'failed'].includes(phase);
@@ -525,13 +525,10 @@ function commitVoice(job) {
   state.stick = true;
   voiceStatus(job, '转写并发送中… 可以离开此会话。');
 }
-function finishRecording(job, capped = false) {
+function finishRecording(job) {
   if (voice !== job || job.phase !== 'recording') return;
   if (job.recorder.state === 'inactive') return finishVoice(job, '录音中断，请重新录制。', true);
-  if (capped) {
-    job.phase = 'limit';
-    voiceStatus(job, '已到录音上限，松开后转写并发送。');
-  } else commitVoice(job);
+  commitVoice(job);
   clearInterval(job.timer);
   job.recorder.stop();
   releaseMic(job);
@@ -540,10 +537,6 @@ function releasePress(job) {
   if (job.discard) return finishVoice(job, '已取消录音。');
   if (job.phase === 'permission') return finishVoice(job, '麦克风开启后，请再按住说话。');
   if (job.phase === 'recording') return finishRecording(job);
-  if (job.phase === 'limit') {
-    commitVoice(job);
-    if (job.stopped) uploadVoice(job);
-  }
 }
 // On a bad network the reply to a send can be lost, whether or not the Mac got it. Then the recording stays on
 // this page, the Mac is asked about this message id (sent, or still being transcribed), and only when it has
@@ -647,9 +640,8 @@ async function startPress(trigger) {
     };
     job.recorder.onstop = () => {
       if (!liveVoice(job)) return;
-      job.stopped = true;
       if (job.phase === 'finishing') uploadVoice(job);
-      else if (job.phase !== 'limit') finishVoice(job, '录音中断，请重新录制。', true);
+      else finishVoice(job, '录音中断，请重新录制。', true);
     };
     job.recorder.onerror = () => finishVoice(job, '录音中断，请重新录制。', true);
     job.recorder.start(1000);
@@ -658,10 +650,7 @@ async function startPress(trigger) {
     const instruction = trigger.pointerId === undefined ? '' : trigger.down ? ' · 下滑取消' : ' · 上滑取消';
     voiceStatus(job, '录音中 0 秒' + instruction);
     job.timer = setInterval(() => {
-      const elapsed = (performance.now() - start) / 1000;
-      // Leave room for the codec's final frame; at the limit still wait for the user to release.
-      if (elapsed >= VOICE_SECONDS - 0.5) finishRecording(job, true);
-      else voiceStatus(job, `录音中 ${Math.floor(elapsed)} 秒` + instruction);
+      voiceStatus(job, `录音中 ${Math.floor((performance.now() - start) / 1000)} 秒` + instruction);
     }, 250);
   } catch (error) {
     finishVoice(job, error.name === 'NotAllowedError' ? '麦克风权限未开启，请在浏览器设置中允许。' : '无法打开麦克风，请检查设备。', true);
@@ -697,7 +686,7 @@ function releaseBall(event) {
   if (Math.hypot(event.clientX - press.x, event.clientY - press.y) <= BALL_TAP_MOVE) chooseInputMode(false);
   return true;
 }
-function holding(job) { return ['permission', 'recording', 'limit'].includes(job?.phase); }
+function holding(job) { return ['permission', 'recording'].includes(job?.phase); }
 function updateDiscard(event) {
   if (!holding(voice) || voice.trigger.pointerId !== event.pointerId) return false;
   const { startY, down } = voice.trigger;
