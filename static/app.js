@@ -95,7 +95,7 @@ function renderCards() {
   if (tapActive()) return;
   const cards = state.sessions.map((s) => {
     const unread = hasUnread(s) ? '<span class="dot unread" role="img" aria-label="有未读消息" title="有未读消息"></span>' : '';
-    return [s.name, `<div class="card${state.current?.name === s.name ? ' current' : ''}" data-name="${esc(s.name)}"><span class="dot ${s.state}"></span><div class="main"><b>${esc(s.nickname)}</b><span class="muted">${esc(s.name)} · ${stateLabel(s.state)}${s.attached ? ' · 终端已连接' : ''}</span>${s.preview ? `<span class="preview">${s.preview_at ? `<time>${sentAt(s.preview_at)}</time>` : ''}${esc(s.preview)}</span>` : ''}</div>${unread}<span class="tag">${esc(s.agent_label)}</span></div>`];
+    return [s.name, `<button type="button" class="card${state.current?.name === s.name ? ' current' : ''}" data-name="${esc(s.name)}"><span class="dot ${esc(s.state)}"></span><b>${esc(s.nickname)}</b><span class="muted">${esc(s.name)} · ${stateLabel(s.state)}${s.attached ? ' · 终端已连接' : ''}</span>${s.preview ? `<span class="preview">${s.preview_at ? `<time>${sentAt(s.preview_at)}</time>` : ''}${esc(s.preview)}</span>` : ''}${unread}<span class="tag">${esc(s.agent_label)}</span></button>`];
   });
   const list = $('list'), shown = [...list.querySelectorAll('.card')];
   if (!cards.length || shown.length !== cards.length || shown.some((el, n) => el.dataset.name !== cards[n][0])) {
