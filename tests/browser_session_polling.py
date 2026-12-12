@@ -92,6 +92,19 @@ async function run() {
   await until(() => card('B'), 'session list did not load');
   check(calls.some((c) => c.action === 'list'), 'initial baseline was not sampled');
   check(!dot('A'), 'existing history is unread on first visit');
+  check(card('B').matches('button[type="button"]'), 'session is not keyboard accessible');
+  const list = document.querySelector('#list'), tag = card('B').querySelector('.tag');
+  const oldTag = tag.textContent;
+  list.style.width = '300px';
+  list.style.setProperty('--reading-size', '20px');
+  list.style.setProperty('--reading-offset', '7.5px');
+  tag.textContent = 'Antigravity';
+  card('B').querySelector('b').textContent = '窄屏长标题'.repeat(10);
+  check(list.scrollWidth === list.clientWidth && tag.getBoundingClientRect().right <= list.getBoundingClientRect().right,
+    'large type or a long session overflows the rail');
+  tag.textContent = oldTag;
+  card('B').querySelector('b').textContent = rows.B.nickname;
+  list.removeAttribute('style');
   let pending = defer('A');
   open('A');
   await until(() => pending.release, 'A request was not held');
