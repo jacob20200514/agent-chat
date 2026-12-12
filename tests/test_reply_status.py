@@ -84,6 +84,24 @@ class ReplyStatusTest(unittest.TestCase):
         self.assertEqual(self.snapshot('codex', started, commentary, large_tool_result, final, finished,
                                        started, commentary, aborted), ('turn-1', STAMP, None, STAMP))
 
+    def test_codex_memory_footer_is_not_part_of_the_card_or_telegram_reply(self):
+        footer = ('<oai-mem-citation>\n<citation_entries>\nMEMORY.md:1-2|note=[test]\n</citation_entries>\n'
+                  '<rollout_ids>\n' + SID + '\n</rollout_ids>\n</oai-mem-citation>')
+        body = '已完成。[说明](https://example.org)\n\n[[send-file: /tmp/report.md | 报告]]'
+        example = '示例\n```xml\n' + footer + '\n```'
+        for raw, expected in [(body + '\n\n' + footer + '\n', body), (example, example),
+                              (example + '\n' + footer, example), (footer + '\n正文', footer + '\n正文'),
+                              ('未闭合\n' + footer[:-1], '未闭合\n' + footer[:-1])]:
+            with self.subTest(tail=raw[-24:]):
+                final = dict(type='response_item', payload=dict(type='message', role='assistant', phase='final_answer',
+                             content=[dict(type='output_text', text=raw)]))
+                done = dict(type='event_msg', timestamp=STAMP, payload=dict(type='task_complete', turn_id='t',
+                            last_agent_message=expected))
+                self.assertEqual(self.snapshot('codex', final, done), ('t', STAMP, reply_status.excerpt(expected), None))
+                log = self.home / 'codex.jsonl'
+                info = log.stat()
+                self.assertEqual(reply_status.reply_text(log, 'codex', info.st_mtime_ns, info.st_size), ('t', expected))
+
     def test_excerpt_lasts_until_the_user_sends_the_next_message(self):
         markdown = '## 结论\n**已修好**，`869c97c` 已推送\n- [打开页面](https://example.com/a)看第二点'
         final = dict(type='assistant', uuid='4', timestamp=STAMP,

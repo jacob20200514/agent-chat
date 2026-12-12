@@ -67,6 +67,17 @@ def block_text(content, kind):
     return '\n'.join(block.get('text') or '' for block in content if isinstance(block, dict) and block.get('type') == kind)
 
 
+def codex_answer(content):
+    """Codex hides its memory footer in the terminal but keeps it in the final response item."""
+    text = block_text(content, 'output_text')
+    body, marker, footer = text.rpartition('<oai-mem-citation>')
+    if marker and footer.lstrip().startswith('<citation_entries>'):
+        _, closed, rest = footer.partition('</oai-mem-citation>')
+        if closed and not rest.strip():
+            return body.rstrip()
+    return text
+
+
 def reverse_lines(path):
     """Raw lines from the end, excluding the line the agent may still be writing."""
     with path.open('rb') as log:
@@ -142,7 +153,7 @@ def scan_reply(path, agent, want_asked=True):
             if (not reply and completed and completed[0] and kind == 'response_item' and payload.get('type') == 'message'
                     and payload.get('role') == 'assistant' and payload.get('phase') == 'final_answer'
                     and text_block(payload.get('content'), 'output_text')):
-                reply = (*completed, block_text(payload['content'], 'output_text'), asked)
+                reply = (*completed, codex_answer(payload['content']), asked)
         if user and not asked:
             asked, asked_at = True, row.get('timestamp')
         if reply and (asked or not want_asked):
