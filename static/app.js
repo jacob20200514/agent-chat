@@ -264,7 +264,8 @@ function renderHeader() {
   const s = state.current; if (!s) return;
   $('chat-name').textContent = s.nickname;
   const model = state.options[s.agent]?.models.find((o) => o.id === s.model)?.label || s.model;
-  $('chat-sub').textContent = [model?.replace(/\s+/g, '').toLowerCase(), s.effort].filter(Boolean).join(' ');
+  $('chat-sub').textContent = [model?.replace(/\s+/g, '').toLowerCase(), s.effort_label || s.effort].filter(Boolean).join(' ');
+  $('chat-sub').classList.toggle('named-effort', !!s.effort_label);
   $('chat-dot').className = 'dot ' + s.state;
   const usable = !!s.agent && s.state !== 'exited';
   for (const id of ['model', 'effort', 'new']) $(id).disabled = !usable;
@@ -961,7 +962,8 @@ async function choose(kind) {
   $('sheet-body').onclick = async (event) => {
     const id = event.target.dataset.id; if (!id) return;
     $('sheet').close(); state.stick = true;
-    await act(kind, { [kind]: id }, '正在切换到 ' + id + '…', visit);
+    const label = kind === 'effort' ? event.target.textContent : id;
+    await act(kind, { [kind]: id }, '正在切换到 ' + label + '…', visit);
   };
 }
 $('model').addEventListener('click', () => choose('model'));

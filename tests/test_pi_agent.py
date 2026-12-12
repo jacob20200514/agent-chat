@@ -147,6 +147,25 @@ class PiAgentTest(unittest.TestCase):
                 server.handle_pi_picker('pi-session', 'model', {'op': 'select', 'id': 'openai/demo'})
             keys.assert_not_called()
 
+    def test_astra_63_efforts_merge_pi_low_alias_without_losing_native_cursor(self):
+        menu = pane('Thinking Level\n>\n→ ✓ minimal   Very brief reasoning\n    low       Light reasoning\n'
+                    '    medium    Moderate reasoning\n    high      Deep reasoning\n'
+                    '    xhigh     Extra-high reasoning\n    max       Maximum reasoning\n'
+                    '  Enter to select · Ctrl+S to set as default · Escape/Ctrl+C to cancel')
+        menu = menu.replace(FOOTER, '0.0%/272k (auto)    (openai-codex) gpt-6.3-astra • minimal')
+        with patch.object(server, 'screen', return_value=menu):
+            choices = server.handle_pi_picker('pi-test', 'effort', {'op': 'open'})['options']
+        self.assertEqual([item['label'] for item in choices], ['Light', 'Medium', 'High', 'Extra High', 'Max'])
+        self.assertEqual([item['id'] for item in choices if item['current']], ['low'])
+        moved = menu.replace('→ ✓ minimal', '  ✓ minimal').replace('    low', '→   low')
+        chosen = pane().replace(FOOTER, '0.0%/272k (auto)    gpt-6.3-astra • low')
+        with patch.object(server, 'screen', side_effect=[menu, moved, chosen]), patch.object(server, 'send_keys') as keys:
+            server.handle_pi_picker('pi-test', 'effort', {'op': 'select', 'id': 'low'})
+        self.assertEqual([call.args[1] for call in keys.call_args_list], ['Down', 'Enter'])
+        with patch.object(server, 'screen', return_value=menu.replace('6.3-astra', '6.2-sol')):
+            other = server.handle_pi_picker('pi-test', 'effort', {'op': 'open'})
+        self.assertEqual([item['label'] for item in other['options']][:2], ['minimal', 'low'])
+
     def test_pi_login_menu_is_detected_even_with_trailing_blank_pane_rows(self):
         self.assertTrue(server.choice_menu('Select authentication method:\n'
                                           '↑↓ navigate enter select escape/ctrl+c cancel\n' + '\n' * 35))

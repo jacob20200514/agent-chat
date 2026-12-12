@@ -659,6 +659,8 @@ def session_snapshot(session, raw):
     session['choice'] = (session['state'] != 'exited' and choice_menu(text)
                          and not input_box_open(raw, session['agent']))
     update_agent_status(session, text)
+    if session['agent'] in ('codex', 'pi') and session['model'] == ASTRA_63:
+        session['effort_label'] = ASTRA_EFFORT_LABELS.get(session['effort'])
     if session['agent'] == 'pi' and session['state'] != 'exited':
         update_pi_turn(session)
     return text
@@ -741,7 +743,12 @@ def codex_warnings_view(text):
     return bool(title and footer)
 
 
-MODEL_FOOTER = re.compile(r'\s*([A-Za-z0-9][A-Za-z0-9_. -]*?)\s+(minimal|low|medium|high|xhigh|max|ultra)\s+·(?:\s.*)?', re.I)
+ASTRA_63 = 'gpt-6.3-astra'
+ASTRA_EFFORT_LABELS = {
+    'minimal': 'Light', 'low': 'Light', 'medium': 'Medium', 'high': 'High', 'xhigh': 'Extra High',
+    'max': 'Max', 'ultra': 'Ultra', 'persistent': 'Persistent',
+}
+MODEL_FOOTER = re.compile(r'\s*([A-Za-z0-9][A-Za-z0-9_. -]*?)\s+(minimal|low|medium|high|xhigh|max|ultra|persistent)\s+·(?:\s.*)?', re.I)
 CLAUDE_MODEL_LABEL = re.compile(r'\b((?:Opus|Sonnet|Fable|Haiku)\s+\d+(?:\.\d+)*)\b', re.I)
 PI_FOOTER = re.compile(r'(?:^|\s)(?:\?|\d+(?:\.\d+)?%)/\S+(?: \(auto\))?(?: • xp)? {2,}'
                        r'(?:\(([\w.-]+)\) )?([\w./:-]+)'
@@ -950,6 +957,29 @@ def pi_picker(text):
     return {'kind': kind, 'options': options, 'cursor': cursor, 'position': pages}
 
 
+def pi_picker_for_display(menu, raw):
+    """Keep all native rows for arrow-key navigation. Only the web and Telegram menus merge aliases."""
+    if menu['kind'] != 'effort':
+        return menu
+    status = {'agent': 'pi', 'state': 'idle'}
+    update_agent_status(status, clean(raw))
+    if status['model'] != ASTRA_63:
+        return menu
+    options = menu['options']
+    for item in options:
+        item['label'] = ASTRA_EFFORT_LABELS.get(item['id'], item['label'])
+    # Pi 1.10's openai-codex provider sends "low" for both "minimal" and "low" on this model.
+    by_id = {item['id']: item for item in options}
+    if 'minimal' in by_id and 'low' in by_id:
+        low, minimal = by_id['low'], by_id['minimal']
+        low['current'] = low['current'] or minimal['current']
+        cursor = options[menu['cursor']] if menu['cursor'] is not None else None
+        options.remove(minimal)
+        if cursor:
+            menu['cursor'] = options.index(low if cursor is minimal else cursor)
+    return menu
+
+
 def handle_pi_picker(name, kind, body):
     raw = screen(name)
     menu = pi_picker(raw)
@@ -961,20 +991,22 @@ def handle_pi_picker(name, kind, body):
     if operation == 'open' and not menu:
         slash(name, '/model' if kind == 'model' else '/thinking', agent='pi')
         for _ in range(20):
-            menu = pi_picker(screen(name))
+            raw = screen(name)
+            menu = pi_picker(raw)
             if menu:
                 break
             time.sleep(.1)
     if not menu or menu['kind'] != kind:
         raise RuntimeError('Pi 选择菜单未打开或已经变化，请关闭弹窗后重试')
     if operation == 'open':
-        return menu
+        return pi_picker_for_display(menu, raw)
     if operation in ('prev', 'next'):
         send_keys(name, 'PageUp' if operation == 'prev' else 'PageDown')
-        updated = pi_picker(screen(name))
+        raw = screen(name)
+        updated = pi_picker(raw)
         if not updated or updated['kind'] != kind:
             raise RuntimeError('Pi 菜单已经关闭，请重新打开')
-        return updated
+        return pi_picker_for_display(updated, raw)
     if operation != 'select' or not isinstance(body.get('id'), str):
         raise ValueError('invalid picker operation')
     requested = body['id']
@@ -1017,10 +1049,18 @@ def codex_options(session):
     selected = next((option for option in choices
                      if key in (option['id'].lower(), re.sub(r'\s+', '', option['label']).lower())), None)
     levels = selected['effort_ids'] if selected else {level for option in choices for level in option['effort_ids']}
+    efforts = [level for level in models()['codex']['efforts'] if level['id'] in levels]
     note = '仅本会话生效；max/ultra 消耗额度更快'
+    if selected and selected['id'] == ASTRA_63:
+        for level in efforts:
+            level['label'] = ASTRA_EFFORT_LABELS[level['id']]
+        costly = [level['label'] for level in efforts if level['id'] in ('max', 'ultra', 'persistent')]
+        note = '仅本会话生效'
+        if costly:
+            note += '。' + '、'.join(costly) + ' 可能更快消耗额度。'
     if not selected:
         note += '。当前模型未识别，可选档位以终端菜单为准。'
-    return {'models': choices, 'efforts': [level for level in models()['codex']['efforts'] if level['id'] in levels],
+    return {'models': choices, 'efforts': efforts,
             'current': {'model': selected['id'] if selected else None, 'effort': current['effort']},
             'effort_note': note}
 

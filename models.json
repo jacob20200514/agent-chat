@@ -26,7 +26,8 @@
     "efforts": [
       {"id": "low", "label": "low", "menu": "Low"}, {"id": "medium", "label": "medium", "menu": "Medium"},
       {"id": "high", "label": "high", "menu": "High"}, {"id": "xhigh", "label": "xhigh", "menu": "Extra high"},
-      {"id": "max", "label": "max", "menu": ["More reasoning", "Max"]}, {"id": "ultra", "label": "ultra", "menu": ["More reasoning", "Ultra"]}
+      {"id": "max", "label": "max", "menu": ["More reasoning", "Max"]}, {"id": "ultra", "label": "ultra", "menu": ["More reasoning", "Ultra"]},
+      {"id": "persistent", "label": "Persistent", "menu": "Persistent"}
     ],
     "effort_note": "仅本会话生效；max/ultra 消耗额度更快，Luna 等模型没有 ultra"
   },

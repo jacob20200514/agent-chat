@@ -551,14 +551,15 @@ class Bridge:
             self.host.update_agent_status(shown, self.host.clean(self.host.capture(session['name'])))
             choices, current = options['efforts'], shown.get('effort')
         rows = [[self.button(('✓ ' if choice['id'] == current else '') + choice['label'], kind='option', option=kind,
-                             topic=thread, session=bound['session'], value=choice['id'])] for choice in choices[:24]]
+                             topic=thread, session=bound['session'], value=choice['id'], display=choice['label'])] for choice in choices[:24]]
         note = '只改这个会话，不动其他会话的默认值。' if kind == 'model' else options.get('effort_note', '')
         return self.say(thread, ('选模型' if kind == 'model' else '选档位') + '（%s）' % telegram_format.escape(note),
                         buttons=rows + [[self.button('取消', kind='dismiss')]])
 
     def pi_menu(self, thread, bound, kind, menu, message_id=None):
         rows = [[self.button(('✓ ' if item['current'] else '') + item['label'] + (' · ' + item['detail'] if item['detail'] and kind == 'model' else ''),
-                             kind='pi', option=kind, topic=thread, session=bound['session'], op='select', value=item['id'])]
+                             kind='pi', option=kind, topic=thread, session=bound['session'], op='select',
+                             value=item['id'], display=item['label'])]
                 for item in menu['options'][:20]]
         rows.append([self.button('上一页', kind='pi', option=kind, topic=thread, session=bound['session'], op='prev'),
                      self.button('下一页', kind='pi', option=kind, topic=thread, session=bound['session'], op='next'),
@@ -739,7 +740,8 @@ class Bridge:
                 self.host.set_model(session, payload['value'])
             else:
                 self.host.set_effort(session, payload['value'])
-        self.edit(message_id, '已切换到 %s（只改这个会话）。' % telegram_format.escape(payload['value']))
+        display = payload['display'] if payload['option'] == 'effort' else payload['value']
+        self.edit(message_id, '已切换到 %s（只改这个会话）。' % telegram_format.escape(display))
 
     def choose_pi(self, thread, payload, message_id):
         bound = self.topic(thread)
@@ -753,7 +755,10 @@ class Bridge:
             result = self.host.handle_pi_picker(session['name'], payload['option'], body)
         if payload['op'] in ('prev', 'next'):
             return self.pi_menu(thread, bound, payload['option'], result, message_id)
-        self.edit(message_id, '已取消。' if payload['op'] == 'cancel' else '已切换到 %s（只改这个会话）。' % telegram_format.escape(payload['value']))
+        if payload['op'] == 'cancel':
+            return self.edit(message_id, '已取消。')
+        display = payload['display'] if payload['option'] == 'effort' else payload['value']
+        self.edit(message_id, '已切换到 %s（只改这个会话）。' % telegram_format.escape(display))
 
     def close(self, thread, payload, message_id):
         bound = self.topic(thread)

@@ -62,6 +62,7 @@ git clone https://github.com/jacob20200514/Agent-chat.git ~/agent-chat
 - Claude、Codex 和 CodeBuddy 的网页 Model / Effort 走各自 CLI 菜单的会话内切换。CodeBuddy 的 Effort 会改全局默认（页面上有提示）。CodeBuddy 正在回答时不能切模型（它会打开菜单但不认回车），网页和 Telegram 会直接提示等这轮答完再切；所选档位当前模型不支持时如实报错，不显示已切换。在终端直接操作时，以 CLI 菜单标注的会话内与全局保存方式为准。
 - 打开 Model 时，Codex 通过本机 App Server、Claude 通过 Agent SDK、CodeBuddy 通过本机 ACP 读取模型。读取失败可关闭菜单后重试。Codex 的 Effort 也自动读取，Claude 和 CodeBuddy 的 Effort 选项来自 `models.json`。
 - Pi 的 Model 和 Effort 在网页弹窗里直接点选，选项和当前值来自该会话的原生菜单；取消会退出菜单。切换只对当前会话生效，不改默认值。有草稿或 Pi 正在工作时，不会把切换命令发进对话。
+- GPT-6.3 Astra 在网页和 Telegram 使用 [OpenAI 的界面名称](https://learn.chatgpt.com/docs/models?surface=app)。Light 对应终端的 low，Extra High 对应 xhigh。Pi 的 openai-codex 接口把 minimal 和 low 都映射到 Light。Codex 支持时还可选择 Ultra 和 [Persistent](https://learn.chatgpt.com/docs/whats-new/gpt-63-astra)（持续处理长任务）。
 - 「运行中 / 空闲」优先用 CLI 自己的记录：Claude 读会话登记文件 `~/.claude/sessions/<pid>.json` 的状态（等你确认或打开菜单时算空闲），Codex 读当前对话记录里这一轮的开始与完成/中断事件。读不到时（旧版本、CodeBuddy、Pi）看屏幕：Pi 看输入框边框上的转圈，CodeBuddy 和 Claude 看输入框上方带计时的状态行（下面挂着提示或待办也算），Codex 看「Working (时长 •」一行；窄窗格把「esc to interrupt」截掉也能认出。CodeBuddy 被打断时对话记录不写结束标记，所以不用它的记录判断。
 - 未读蓝点只根据各 Agent 当前对话的完成记录显示；思考、工具输出、终端重绘和流式生成不会触发。打开对话后清除蓝点。识别不到该窗格的对话记录时不猜测。通过网页新建的 Pi 会话用 `pi-session-status.ts` 关联其记录。
 - 对话顶部副行只显示模型和推理档位，从各自终端读取，终端里切换也会同步。Pi、Codex 和新版 CodeBuddy 读底部状态行；Claude 和已有 CodeBuddy 会话读欢迎区及切换确认，Claude 的会话切换确认优先于重绘的欢迎信息。Claude 历史不完整且缺少切换确认、或可读输出中缺少状态信息时留空，不把启动默认值或网页旧记录当作当前值。

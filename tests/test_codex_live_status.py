@@ -182,6 +182,23 @@ class CodexLiveStatus(unittest.TestCase):
         self.assertEqual([effort['id'] for effort in second['efforts']], ['low'])
         self.assertEqual((second['current']['model'], second['current']['effort']), ('gpt-6-luna', 'low'))
 
+    def test_astra_63_picker_uses_display_names_and_native_effort_ids(self):
+        self.raw = pane('GPT-6.3-Astra', 'persistent')
+        levels = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']
+        astra = dict(model='gpt-6.3-astra', displayName='GPT-6.3-Astra',
+                     supportedReasoningEfforts=[{'reasoningEffort': level} for level in levels])
+        path = '/api/sessions/codex-test'
+        with patch.object(self.server, 'screen', side_effect=lambda name: self.raw), \
+                patch('model_catalogs.codex_models', return_value=[*CATALOG, astra]):
+            options = self.get(path + '/options')
+            self.assertEqual(options['current'], {'model': 'gpt-6.3-astra', 'effort': 'persistent'})
+            self.assertEqual([item['id'] for item in options['efforts']], levels)
+            self.assertEqual([item['label'] for item in options['efforts']],
+                             ['Light', 'Medium', 'High', 'Extra High', 'Max', 'Ultra', 'Persistent'])
+            self.assertEqual(self.get(path + '/output')['session']['effort_label'], 'Persistent')
+            self.raw = pane('GPT-6.2-Sol', 'low')
+            self.assertEqual([item['label'] for item in self.get(path + '/options')['efforts']], ['low', 'ultra'])
+
     def test_dynamic_model_applies_only_to_the_current_session(self):
         self.raw = pane('GPT-6-Luna', 'low')
         session = dict(self.saved)
