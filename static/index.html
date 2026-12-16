@@ -77,8 +77,10 @@ header [data-font-step="1"] { border-radius:0 10px 10px 0; }
 #badge-toggle[aria-checked="true"] .muted { color:var(--accent); }
 #badge-status { margin:0 0 8px; }
 #badge-status:empty { display:none; }
-#list { flex:1; overflow:auto; overscroll-behavior:contain; padding:10px 10px max(12px,env(safe-area-inset-bottom)); display:grid; grid-template-columns:minmax(0,1fr); gap:8px; align-content:start; font-size:calc(16px + var(--reading-offset)); }
+#list, #recoveries:not([hidden]) { overflow:auto; overscroll-behavior:contain; padding:10px 10px max(12px,env(safe-area-inset-bottom)); display:grid; grid-template-columns:minmax(0,1fr); gap:8px; align-content:start; font-size:calc(16px + var(--reading-offset)); }
+#list { flex:1; }
 #list > .muted { text-align:center; padding:24px 8px; }
+#recoveries:not([hidden]) { max-height:38%; padding-bottom:0; }
 .card { min-width:0; width:100%; text-align:left; background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:13px 14px; box-shadow:var(--elevation);
   display:grid; grid-template-columns:9px minmax(0,1fr) auto auto; align-items:center; gap:3px 8px; }
 .card b { grid-column:2; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-weight:650; }
@@ -148,6 +150,9 @@ header [data-font-step="1"] { border-radius:0 10px 10px 0; }
 #attached .file .ui-icon { flex:none; }
 #attached .file span:last-child { overflow:hidden; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; word-break:break-all; line-height:1.3; }
 #attached button { position:absolute; top:0; right:0; width:22px; height:22px; min-height:0; padding:0; border-radius:50%; font-size:12px; line-height:1; }
+#activity { font-size:12px; color:var(--muted); padding:4px 12px; overflow-wrap:anywhere; }
+#draft-answer { white-space:pre-wrap; max-height:18vh; overflow:auto; margin-top:3px; color:var(--text); }
+body.voice-full #activity { display:none; }
 #status { font-size:12px; color:var(--muted); padding:2px 12px; min-height:20px; }
 #status.error { color:var(--danger); }
 dialog { background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:16px; width:min(420px, 92vw); padding:22px; max-height:80dvh; box-shadow:0 24px 90px rgb(0 0 0 / 20%); }
@@ -177,7 +182,7 @@ body.wide #home h1, body.wide .home-actions { flex-basis:100%; }
 body.wide #create-open { flex:1; margin:0 4px; }
 body.wide #create-open::before { content:"＋"; margin-right:5px; }
 body.wide #back { display:none; }
-body.wide #list { gap:4px; padding:10px; }
+body.wide #list, body.wide #recoveries { gap:4px; padding:10px; }
 body.wide .card { padding:12px; box-shadow:none; border-color:transparent; }
 body.wide .card.current { border-color:color-mix(in srgb,var(--accent) 30%,var(--line)); background:var(--tint); }
 body.wide .card.current .tag { background:var(--panel); }
@@ -189,7 +194,7 @@ body.wide .bar #kill { margin-left:auto; border-color:var(--line); }
 body.wide #empty.on { display:flex; margin:0 0 0 var(--sidebar); height:100dvh; flex-direction:column; gap:10px; align-items:center; justify-content:center; }
 #empty::before { width:62px; margin-bottom:6px; }
 #empty strong { font-size:calc(22px + var(--reading-offset)); color:var(--text); }
-body.wide:not(.voice-full) #chat > :is(#log,#status,#compose,#keys,#attached,#voice-row) { padding-inline:var(--gutter); }
+body.wide:not(.voice-full) #chat > :is(#log,#status,#activity,#compose,#keys,#attached,#voice-row) { padding-inline:var(--gutter); }
 body.wide #log { padding-block:24px; }
 body.wide .block { margin-bottom:20px; }
 body.wide .block.agent { padding:18px 20px 38px; }
@@ -243,6 +248,7 @@ body.voice-full #voice-row { position:fixed; left:calc(var(--rail) + 8px); top:c
     <button type="button" data-font-step="-1" aria-label="字体变小">−</button><button type="button" data-font-step="1" aria-label="字体变大">+</button>
     <button id="theme-toggle" type="button"></button><button id="create-open" class="primary">新建</button><button id="home-menu-open" type="button" aria-label="更多" aria-haspopup="dialog" aria-controls="home-menu">···</button>
   </div></header>
+  <div id="recoveries" hidden aria-label="待恢复会话"></div>
   <div id="list"></div>
   <p id="home-status" class="muted pad" style="margin:0"></p>
 </section>
@@ -251,8 +257,9 @@ body.voice-full #voice-row { position:fixed; left:calc(var(--rail) + 8px); top:c
 
 <section id="chat" class="view">
   <header><button id="back" aria-label="返回">‹</button><span id="chat-dot" class="dot"></span><h1><span id="chat-name"></span><small id="chat-sub"></small></h1><button type="button" data-font-step="-1" aria-label="字体变小">−</button><button type="button" data-font-step="1" aria-label="字体变大">+</button><button id="rename">改名</button></header>
-  <div class="bar"><button id="model">Model</button><button id="effort">Effort</button><button id="new">New</button><button id="usage" type="button" hidden>额度</button><button id="keys-toggle">按键</button><button id="kill" class="danger">关闭 tmux</button></div>
+  <div class="bar"><button id="model">Model</button><button id="effort">Effort</button><button id="new">New</button><button id="usage" type="button" hidden>额度</button><button id="agy-login" type="button" hidden>登录</button><button id="commands" type="button" hidden>命令</button><button id="memory" type="button" hidden>记忆</button><button id="keys-toggle">按键</button><button id="kill" class="danger">关闭会话</button></div>
   <div id="log"></div>
+  <div id="activity" hidden><span id="progress-label"></span><div id="draft-answer" hidden></div></div>
   <div id="status"></div>
   <div id="keys"><button data-key="Up">↑</button><button data-key="Down">↓</button><button data-key="Left">←</button><button data-key="Right">→</button><button data-key="S-Left" aria-label="Shift 加左方向键" title="Shift 加左方向键（Codex 提示时回答问题）">⇧←</button><button data-key="Enter">Enter</button><button data-key="Escape">Esc</button><button data-key="Tab">Tab</button><button data-key="s">s</button><button data-key="y">y</button><button data-key="n">n</button><button data-key="1">1</button><button data-key="2">2</button><button data-key="3">3</button><button data-key="4">4</button><button data-key="C-c">Ctrl-C</button></div>
   <div id="voice-font"><button type="button" data-font-step="1" aria-label="字体变大">+</button><button type="button" data-font-step="-1" aria-label="字体变小">−</button></div>
@@ -273,6 +280,9 @@ body.voice-full #voice-row { position:fixed; left:calc(var(--rail) + 8px); top:c
     <span id="badge-label">主屏幕角标</span><span id="badge-state" class="muted" aria-hidden="true">已关闭</span>
   </button>
   <p id="badge-status" class="muted" role="status"></p>
+  <button id="archives" type="button">已归档对话</button>
+  <button id="private-skills" type="button" hidden>私人技能与公共库</button>
+  <button id="global-review" type="button" hidden>跨话题复盘</button>
   <button id="logout" type="button" class="danger">退出登录</button>
   <form method="dialog" class="row"><button autofocus>关闭</button></form>
 </dialog>

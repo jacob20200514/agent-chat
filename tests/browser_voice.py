@@ -10,9 +10,9 @@ ROOT = Path(__file__).resolve().parents[1]
 HARNESS = r"""
 <script>
 const session = (name, agent) => ({name, nickname: name, agent, state: 'idle', created: 1});
-const sessions = {A: session('A', 'claude'), B: session('B', 'codex'), Shell: session('Shell', null)};
+const sessions = {A: session('A', 'claude'), B: session('B', 'codex'), G: session('G', 'agy'), Shell: session('Shell', null)};
 let allowed = false, uploads = [], sends = [], releases = 0, requests = 0, pausePermission = false, grant, voiceMenu = false;
-const output = {A: [], B: [], Shell: []};
+const output = {A: [], B: [], G: [], Shell: []};
 let imageUploads = 0, statusChecks = [];
 const response = (data, status = 200) => ({ok: status === 200, status, json: async () => data});
 Object.defineProperty(navigator, 'mediaDevices', {value: {getUserMedia: async () => {
@@ -268,6 +268,14 @@ window.addEventListener('load', async () => {
     check(full() && q('log').textContent === portraitText, 'reopening the chat in landscape did not show the conversation immediately');
     q('back').click(); check(!full(), 'leaving the chat stayed full screen');
     rotate(false);
+    open('G');
+    check(shown('mic') && shown('voice-hold') && !shown('attach'), 'AGY voice must work without file access');
+    press(); await wait(recording, 'AGY did not record'); release();
+    await wait(() => uploads.length === 10, 'AGY did not upload');
+    uploads[9].reply({text: '给 Gemini 的语音'});
+    await wait(() => sends.length === 11 && status().includes('已发送'), 'AGY voice did not send');
+    check(sends[10].name === 'G' && sends[10].voice_session.agent === 'agy' && sends[10].text === '给 Gemini 的语音',
+      'AGY voice went to the wrong agent');
     result.textContent = 'PASS';
   } catch (error) { result.textContent = 'FAIL: ' + error.message; }
 });

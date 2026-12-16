@@ -6,10 +6,12 @@ expose a known session/format, omit the metadata instead of attributing another
 pane's state to this one.
 """
 import hashlib
+import os
 import json
 import re
 import sqlite3
 import subprocess
+import threading
 from contextlib import closing
 from datetime import datetime
 from functools import lru_cache
@@ -186,43 +188,129 @@ def reply_text(path, agent, modified_ns, size):
 # Claude publishes its own presence in the session registry: 'waiting' is a permission prompt or an
 # open dialog/menu, 'shell' is idle with background shell tasks. Unknown values fall back to the screen.
 CLAUDE_WORKING = {'busy': True, 'idle': False, 'waiting': False, 'shell': False}
-CODEX_TURN_EVENTS = (b'task_started', b'task_complete', b'turn_aborted')
+ACTIONS = {'read': '读取', 'search': '查找', 'edit': '修改', 'run': '执行命令', 'tool': '调用工具'}
+
+
+def activity(session, kind, active, done, failed, since):
+    """Untrusted metadata never supplies its own label, arguments, stdout or tool name."""
+    if not all(type(n) is int and 0 <= n <= 1024 for n in (active, done, failed)) or failed > done:
+        return
+    parts = []
+    if active:
+        parts.append('正在' + ACTIONS.get(kind, '调用工具') + (f'（并行 {active} 项）' if active > 1 else ''))
+    if done:
+        parts.append(f'已结束 {done} 步')
+    if failed:
+        parts.append(f'{failed} 步失败')
+    if parts:
+        session['activity'] = ' · '.join(parts)
+    if type(since) is int and 10**12 <= since < 10**13:
+        session['activity_at'] = since
+
+
+class CodexTurn:
+    """Count identified calls, not messages or model prose. Only keep IDs and fixed labels."""
+    def __init__(self):
+        self.root = self.at = None
+        self.running = set()
+        self.active = {}
+        self.done = set()
+        self.failed = set()
+        self.overflow = False
+
+    def accept(self, row):
+        if not isinstance(row, dict) or not isinstance(row.get('payload'), dict):
+            return
+        event = row['payload']
+        kind, turn = event.get('type'), event.get('turn_id')
+        if row.get('type') == 'event_msg':
+            if not isinstance(turn, str) or not turn:
+                return
+            root = turn == event.get('root_turn_id', turn)
+            if kind == 'task_started':
+                if root and turn != self.root:
+                    self.__init__()
+                    self.root = turn
+                    seconds = event.get('started_at')
+                    self.at = seconds * 1000 if type(seconds) is int else event.get('started_at_ms')
+                if root or event.get('root_turn_id') == self.root:
+                    self.running.add(turn)
+            elif kind in ('task_complete', 'turn_aborted'):
+                if root and turn == self.root:
+                    self.__init__()
+                else:
+                    self.running.discard(turn)
+            if not self.running or turn not in self.running or kind != 'item_completed':
+                return
+            item = event.get('item')
+            if not isinstance(item, dict) or item.get('type') not in ('FileChange', 'CommandExecution', 'McpToolCall'):
+                return
+            key = item.get('id')
+            failed = item.get('status') in ('failed', 'declined', 'cancelled')
+        elif row.get('type') == 'response_item' and self.running and (not turn or turn in self.running):
+            key = event.get('call_id')
+            if kind not in ('function_call', 'custom_tool_call', 'function_call_output', 'custom_tool_call_output'):
+                return
+            failed = event.get('status') == 'failed'
+        else:
+            return
+        if not isinstance(key, str) or not key or len(key) > 256 or self.overflow:
+            return
+        if key not in self.done and key not in self.active and len(self.active) + len(self.done) >= 1024:
+            self.overflow = True
+            return
+        if kind in ('function_call', 'custom_tool_call'):
+            if key not in self.done:
+                name = event.get('name') if isinstance(event.get('name'), str) else None
+                label = {'exec_command': 'run', 'shell_command': 'run', 'apply_patch': 'edit',
+                         'read_file': 'read', 'search': 'search'}.get(name, 'tool')
+                self.active.setdefault(key, label)
+        else:
+            self.active.pop(key, None)
+            self.done.add(key)
+            if failed:
+                self.failed.add(key)
+
+    def publish(self, session):
+        if self.running and not self.overflow:
+            activity(session, next(reversed(self.active.values()), None), len(self.active),
+                     len(self.done), len(self.failed), self.at)
 
 
 codex_turns = {}
+turn_lock = threading.Lock()
 
 
-def codex_turn_open(path, size):
-    """Codex records every turn's start and its completion or abort. One root turn runs at a time, and a nested
-    turn's end is not the root's. The rollout only grows, so each call reads just the bytes appended since."""
-    offset, running = codex_turns.get(path, (0, frozenset()))
-    if size < offset:
-        offset, running = 0, frozenset()
-    if size > offset:
-        with path.open('rb') as log:
-            log.seek(offset)
-            chunk = log.read(size - offset)
-        end = chunk.rfind(b'\n') + 1  # the record after the last newline may still be being written
-        for line in chunk[:end].split(b'\n'):
-            if not any(needle in line for needle in CODEX_TURN_EVENTS):
-                continue
-            try:
-                row = json.loads(line)
-            except (UnicodeError, ValueError):
-                continue
-            payload = row.get('payload') if isinstance(row, dict) and row.get('type') == 'event_msg' else None
-            if not isinstance(payload, dict):
-                continue
-            event, turn = payload.get('type'), payload.get('turn_id')
-            root = turn == payload.get('root_turn_id', turn)
-            if event == 'task_started':
-                running = frozenset({turn}) if root else running | {turn}
-            elif event in ('task_complete', 'turn_aborted'):
-                running = frozenset() if root else running - {turn}
-        if len(codex_turns) >= 64:
-            codex_turns.clear()
-        codex_turns[path] = (offset + end, running)
-    return bool(running)
+def codex_turn_open(path, size, session=None):
+    """Incrementally consume complete lines. Web, badge and Telegram can poll the same rollout concurrently."""
+    with turn_lock:
+        info = path.stat()
+        size = info.st_size
+        offset, inode, modified, turn = codex_turns.get(path, (0, None, None, None))
+        if inode != info.st_ino or size < offset or size == offset and modified != info.st_mtime_ns:
+            turn, offset = CodexTurn(), 0
+        if size > offset:
+            with path.open('rb') as log:
+                if os.fstat(log.fileno()).st_ino != info.st_ino:
+                    return None
+                log.seek(offset)
+                chunk = log.read(size - offset)
+            end = chunk.rfind(b'\n') + 1
+            offset += end
+            for line in chunk[:end].split(b'\n'):
+                if not any(token in line for token in (b'task_started', b'task_complete', b'turn_aborted',
+                                                       b'item_completed', b'function_call', b'custom_tool_call')):
+                    continue
+                try:
+                    turn.accept(json.loads(line))
+                except ValueError:
+                    continue
+            if len(codex_turns) >= 64:
+                codex_turns.clear()
+            codex_turns[path] = (offset, info.st_ino, info.st_mtime_ns, turn)
+        if session is not None:
+            turn.publish(session)
+        return bool(turn.running)
 
 
 def codex_worker_pids(pid):
@@ -248,6 +336,27 @@ def read_codex_database(path):
     return closing(sqlite3.connect(f'{path.as_uri()}?{mode}', uri=True, timeout=.1))
 
 
+def codex_open_file(root, state, pids):
+    """Some CLI launches write no thread logs. Require exactly one open, indexed main rollout."""
+    try:
+        result = subprocess.run(['/usr/sbin/lsof', '-nP', '-p', ','.join(map(str, pids)), '-Fn'],
+                                capture_output=True, text=True, timeout=2)
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return None, None
+    paths = {Path(line[1:]) for line in result.stdout.splitlines() if line.startswith('n') and line.endswith('.jsonl')
+             and Path(line[1:]).name.startswith('rollout-')}
+    if result.returncode or len(paths) != 1:
+        return None, None
+    path = paths.pop()
+    if not path.is_relative_to(root / 'sessions') or path.resolve() != path:
+        return None, None
+    with read_codex_database(state) as db:
+        rows = db.execute("SELECT id FROM threads WHERE rollout_path = ? AND source = 'cli'", (str(path),)).fetchall()
+    if len(rows) == 1 and path.name.endswith(f'-{rows[0][0]}.jsonl'):
+        return rows[0][0], path
+    return None, None
+
+
 def bound_codex_transcript(root, pid, started):
     """Resolve the CLI's top-level thread from the Codex process's own log records."""
     def database(prefix):
@@ -271,6 +380,10 @@ def bound_codex_transcript(root, pid, started):
           ORDER BY max(id) DESC''',
                                 (started, *(f'pid:{p}:*' for p in pids))).fetchall()
     if not candidates:
+        # A meaningful shutdown log must never be bypassed with a lingering descriptor.
+        with read_codex_database(logs) as db:
+            if not db.execute('SELECT 1 FROM logs LIMIT 1').fetchone():
+                return codex_open_file(root, state, pids)
         return None, None
     with read_codex_database(state) as db:
         has_originator = any(row[1] == 'originator' for row in db.execute('PRAGMA table_info(threads)'))
@@ -329,7 +442,7 @@ def codebuddy_conversation(folder, started):
     return latest
 
 
-def native_status(agent, process, home, full=False):
+def native_status(agent, process, home, full=False, *, activity_target=None):
     """(reply status, whether a turn is running) for the CLI process; either is None when not exposed.
     CodeBuddy's turn state is not read from its transcript: an interrupted turn writes no end record.
     With full, the status also carries the reply's whole text (the Telegram side sends it; the page never)."""
@@ -367,7 +480,7 @@ def native_status(agent, process, home, full=False):
                     if whole and whole[0] == reply[0]:
                         reply = (*reply, whole[1])
                 if agent == 'codex':
-                    working = codex_turn_open(path, info.st_size)
+                    working = codex_turn_open(path, info.st_size, activity_target)
             except FileNotFoundError:
                 pass  # Session is live but has not created its transcript yet.
         return reply_status(f'{agent}:{session}', reply), working

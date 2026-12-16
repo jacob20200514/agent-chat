@@ -31,9 +31,20 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote
 
+import agy_login
+import agy_native
+import agy_session
 import model_catalogs
+import private_pi
+import private_accounts
+import private_inbox
+import skill_card
+import private_actions
+import private_profiles
 import push_badge
 import reply_status
+import recovery
+import native_commands
 import telegram_bridge
 import voice_transcription
 
@@ -52,6 +63,8 @@ MIN_PASSWORD = 8
 REMEMBER_SECONDS = 30 * 86400
 SESSION_SECONDS = 12 * 3600
 HISTORY_LINES = 3000
+# Routing only: changing this switch must never change a running pane's capabilities.
+AGY_WORK = os.environ.get('AGENT_CHAT_AGY_NATIVE', '1') == '1'
 # Pictures and other files sent from the page are kept here and the message carries their path; the agent opens
 # the file with its own tools. Day folders older than UPLOAD_DAYS are deleted when the next upload comes in
 # (pictures 2026-11-27, any file 2026-12-01).
@@ -71,6 +84,7 @@ AGENTS = {
     'codex': {'label': 'Codex', 'command': 'codex -c check_for_update_on_startup=false --no-alt-screen --sandbox danger-full-access --ask-for-approval never', 'new': '/new'},
     'codebuddy': {'label': 'CodeBuddy', 'command': 'codebuddy -y', 'new': '/clear'},
     'pi': {'label': 'Pi', 'command': 'pi --tui-mode regular', 'new': '/new'},
+    'agy': {'label': 'Antigravity', 'command': 'agy', 'new': '/new'},
 }
 # Every agent starts this wide. A desktop window shows the CLI's lines whole and a phone wraps each long line
 # (2026-11-23; this replaced a wide/narrow toggle, because each resize left Claude's latest output twice in the
@@ -79,6 +93,8 @@ AGENTS = {
 PANE_WIDTH = 100
 for _agent, _override in json.loads((DATA / 'agents.json').read_text()).items() if (DATA / 'agents.json').exists() else ():
     AGENTS[_agent]['command'] = _override['command']
+    if _agent == 'pi' and 'private_command' in _override:
+        AGENTS['pi']['private_command'] = _override['private_command']
 SHELLS = {'zsh', 'bash', 'sh', 'fish', 'login', '-zsh', '-bash'}
 KEYS = {'Up', 'Down', 'Left', 'Right', 'S-Left', 'Enter', 'Escape', 'Tab', 'BTab', 'C-c', 'BSpace', 'Space',
         '1', '2', '3', '4', '5', '6', '7', '8', '9', 'y', 'n', 's'}
@@ -96,6 +112,8 @@ voice_working = {}
 login_failures = {'count': 0, 'until': 0.0}
 voice_lock = threading.Lock()
 badges = None
+google_login = agy_login.Login()
+bridge = None
 
 
 def load(name, default):
@@ -106,7 +124,7 @@ def load(name, default):
 
 
 def save(name, value):
-    DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
+    (DATA / name).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     tmp = DATA / (name + '.tmp')
     tmp.write_text(json.dumps(value, ensure_ascii=False, indent=1))
     os.chmod(tmp, 0o600)
@@ -224,7 +242,11 @@ def direct_allowed(peer, local, host):
 def tmux(*args, data=None, check=True):
     proc = subprocess.run([TMUX, '-u', *args], input=data, capture_output=True, text=True, timeout=15)
     if check and proc.returncode:
-        raise RuntimeError(proc.stderr.strip() or 'tmux failed')
+        error = proc.stderr.strip()
+        if args[0] == 'list-panes' and (error.startswith('no server running on ')
+                                        or error.startswith('error connecting to ') and error.endswith('(No such file or directory)')):
+            return ''
+        raise RuntimeError(error or 'tmux failed')
     return proc.stdout
 
 
@@ -240,15 +262,17 @@ def session_lock(name):
 def list_sessions(only=None):
     """All tmux sessions, or with only= just that one: the chat page polls every second and needs no ps
     run for the other panes."""
-    out = tmux('list-panes', '-a', '-F', '#{session_name}\t#{session_created}\t#{session_attached}\t#{pane_current_command}\t#{pane_tty}\t#{window_active}\t#{pane_active}\t#{pane_dead}\t#{history_size}\t#{history_limit}', check=False)
+    out = tmux('list-panes', '-a', '-F', '#{session_name}\t#{session_created}\t#{session_attached}\t#{pane_current_command}\t#{pane_tty}\t#{window_active}\t#{pane_active}\t#{pane_dead}\t#{history_size}\t#{history_limit}\t#{pid}:#{start_time}:#{session_id}:#{pane_id}:#{pane_pid}\t#{AC_RECOVERY}#{?AC_PRIVATE,|#{AC_PRIVATE},}')
     rows = {}
     for line in out.splitlines():
-        name, created, attached, command, tty, window_active, pane_active, dead, history_size, history_limit = line.split('\t')
+        name, created, attached, command, tty, window_active, pane_active, dead, history_size, history_limit, identity, candidate = line.split('\t')
         if only is not None and name != only:
             continue
         if name in rows and not (window_active == '1' and pane_active == '1'):
             continue
-        rows[name] = {'name': name, 'created': int(created), 'attached': int(attached), 'command': command, 'tty': tty, 'dead': dead == '1',
+        candidate, _, private = candidate.partition('|')
+        rows[name] = {'name': name, 'private': private, 'created': int(created), 'attached': int(attached), 'command': command,
+                      'pane': hashlib.sha256(identity.encode()).hexdigest()[:24], 'candidate': candidate, 'tty': tty, 'dead': dead == '1',
                       'history_complete': int(history_size) <= HISTORY_LINES and int(history_size) < int(history_limit)}
     meta = load('sessions.json', {})
     result = []
@@ -256,11 +280,33 @@ def list_sessions(only=None):
         saved = meta.get(row['name'], {})
         agent = detect_agent(row) or saved.get('agent')
         shell = row['command'] in SHELLS or row['dead']
-        result.append({'name': row['name'], 'nickname': saved.get('nickname') or row['name'], 'agent': None if shell else agent,
+        process = row.get('_agent_process')
+        run = hashlib.sha256(f"{row['pane']}:{process[0] if process else ''}".encode()).hexdigest()[:24]
+        private = row['private']
+        if private or row.get('private_host') or saved.get('private_run'):
+            # A marked, orphaned or partially created pane must never become a work agent.
+            if (not private or not row.get('private_host') or agent != 'pi' or not process or shell
+                    or saved.get('private_run') != private or saved.get('private_pane') != row['pane']
+                    or saved.get('private_pid') != process[0] or saved.get('dialog') != row['private_host']):
+                continue
+        result.append({'name': row['name'], 'pane': row['pane'], 'run': run, 'candidate': row['candidate'],
+                       'nickname': saved.get('nickname') or row['name'], 'agent': None if shell else agent,
                        'agent_label': AGENTS[agent]['label'] if agent and not shell else ('Shell' if shell else '未知'),
                        'created': row['created'], 'attached': row['attached'], 'model': saved.get('model'), 'effort': saved.get('effort'),
+                       'account': saved.get('account'),
                        'state': 'exited' if shell else 'unknown', 'dead': row['dead'], 'history_complete': row['history_complete'],
                        '_agent_process': row.get('_agent_process')})
+        if private:
+            result[-1].update(private=True, dialog=saved['dialog'], native_pi=bool(saved.get('native_pi')),
+                              agent_label='AgentsBot' if saved.get('native_pi') else 'AgentsBot · 旧版沙箱',
+                              project=str(private_pi.folder(Path.home(), saved['dialog']) / 'project'))
+        if not process and not shell and (row.get('unmanaged_agy') or row['command'] == 'agy'):
+            result[-1].update(read_only=True, agent=None, agent_label='Antigravity · 未接管')
+        elif agent == 'agy' and not shell:
+            if row.get('agy_native'):
+                result[-1].update(agy_native=True, project=saved.get('project'))
+            else:
+                result[-1]['agent_label'] += ' · 原版·仅聊天'
     return sorted(result, key=lambda r: -r['created'])
 
 
@@ -283,7 +329,23 @@ def detect_agent(row):
         executable = Path(words[0]).name
         if executable == 'node' and len(words) > 1:
             executable = Path(words[1]).name
-        agent = 'claude' if executable == 'claude.exe' else executable
+        if executable.lower().startswith('python') and f' {ROOT / "private_pi.py"} ' in command:
+            row['private_host'] = Path(command.split(f' {ROOT / "private_pi.py"} ', 1)[1].split()[0]).name
+            agent = 'pi'
+        elif executable == 'account_terminal.mjs' and f' {ROOT / "account_terminal.mjs"} ' in command:
+            agent = 'pi'
+        elif executable.lower().startswith('python') and f' {ROOT / "agy_native.py"} ' in command:
+            if f' {ROOT / "agy_native.py"} {DATA.resolve() / "agy"} ' not in command:
+                continue
+            row['agy_native'] = True
+            agent = 'agy'
+        elif executable.lower().startswith('python') and f' {ROOT / "agy_session.py"} ' in command:
+            agent = 'agy'
+        elif executable == 'agy':
+            row['unmanaged_agy'] = True
+            continue  # Only the platform supervisor can attest a managed native TUI.
+        else:
+            agent = 'claude' if executable == 'claude.exe' else executable
         if agent not in AGENTS:
             continue
         days, sep, clock = elapsed.partition('-')
@@ -505,10 +567,23 @@ def pi_message_text(message):
 @lru_cache(maxsize=16)
 def pi_transcript(path, modified_ns, size):
     """Pi journals contain typed messages: neither terminal redraws nor tool output are replies."""
-    with path.open(encoding='utf-8') as log:
+    private = path.is_relative_to(Path.home() / '.agentsbot')
+    if private:
+        stamp = private_pi.safe_file(path)
+        stream = os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), encoding='utf-8')
+    else:
+        stream = path.open(encoding='utf-8')
+    with stream as log:
+        if private:
+            opened = os.fstat(log.fileno())
+            if [opened.st_dev, opened.st_ino, opened.st_ctime_ns] != stamp:
+                raise ValueError('私人记录已变化')
         header = json.loads(next(log))
+        if private and (not path.name.endswith(str(header.get('id')) + '.jsonl')
+                        or header.get('cwd') != str(path.parent.parent / 'project')):
+            raise ValueError('私人记录身份不符')
         if header.get('type') != 'session':
-            return '', None, None, None, (), None, None
+            return '', (), None, None, (), None, {}
         entries = {}
         leaf = None
         for line in log:
@@ -518,7 +593,8 @@ def pi_transcript(path, modified_ns, size):
             if entry.get('id'):
                 leaf = entry['id']
                 entries[leaf] = entry
-    preview, preview_at, reply, selection, asked, full = None, None, None, None, [], None
+    links, citing, last_message = {}, None, None
+    preview, preview_at, selection, asked, finals = None, None, None, [], []
     while leaf:
         entry = entries.get(leaf, {})
         leaf = entry.get('parentId')
@@ -527,23 +603,39 @@ def pi_transcript(path, modified_ns, size):
         if entry.get('type') != 'message':
             continue
         msg = entry['message']
+        if last_message is None:
+            last_message = entry['id']
+        if private and citing and msg['role'] == 'toolResult' and msg.get('toolName') in ('history_search', 'history_read', 'private_search'):
+            details = msg.get('details') or {}
+            for link in details.get('historyRefs', []):
+                if '#' + link['code'] in finals[-1][2]:
+                    links.setdefault(citing, {})[link['ref']] = (details.get('hostPid'), details.get('session'), link)
         if msg['role'] == 'user':
+            citing = None
             asked.append(pi_message_text(msg))
             text = ' '.join(asked[-1].split())
             if preview is None and text and not text.startswith('/'):
                 preview, preview_at = text[:120], reply_status.millis(entry.get('timestamp'))
-        elif reply is None and msg['role'] == 'assistant' and msg.get('stopReason') == 'stop' and pi_message_text(msg).strip():
-            # The excerpt is kept only while no message of the user's follows the reply.
-            reply = (entry['id'], entry.get('timestamp'), None if asked else reply_status.excerpt(pi_message_text(msg)))
-            full = pi_message_text(msg)
-    return preview or '', reply, selection, header.get('id'), tuple(asked), preview_at, full
+        elif msg['role'] == 'assistant' and msg.get('stopReason') == 'stop':
+            text = pi_message_text(msg)
+            if text.strip():
+                # Keep the current turn distinct from a previous stop followed by tools, retry or a new prompt.
+                finals.append((entry['id'], entry.get('timestamp'), text, entry['id'] != last_message))
+                citing = entry['id']
+    return preview or '', tuple(finals), selection, header.get('id'), tuple(asked), preview_at, links
 
 
-def pi_pane_settings(name):
+def pi_pane_settings(name, session=None):
     """What the pane's own Pi published through pi-session-status.ts: provider, transcript path, latest request."""
     settings = tmux('display-message', '-p', '-t', target(name),
+                    '#{?#{==:#{@agent-chat-pi-busy},busy},#{@agent-chat-pi-activity},}\t'
                     '#{@agent-chat-pi-provider}\t#{@agent-chat-pi-session}\t#{@agent-chat-pi-request}',
                     check=False).removesuffix('\n')
+    if settings.count('\t') >= 3:
+        activity, _, settings = settings.partition('\t')
+        match = re.fullmatch(r'([a-z]+):(\d{1,4}):(\d{1,4}):(\d{1,4}):(\d{13})', activity)
+        if match and session is not None:
+            reply_status.activity(session, match[1], *map(int, match.groups()[1:]))
     provider, _, rest = settings.partition('\t')
     filename, _, request = rest.partition('\t')
     return provider, filename, request
@@ -616,9 +708,19 @@ def drop_pi_editor(raw):
     return '\n'.join(lines[:top])
 
 
+def pi_working(session, raw):
+    """A completed turn can leave the editor spinning for minutes during automatic compaction."""
+    started = session.get('activity_at')
+    if session.pop('_pi_stopped', False):
+        finished = session['reply']['at']
+        if not started or (finished is not None and started <= finished):
+            return False
+    return bool(started or busy(raw, 'pi'))
+
+
 def update_pi_turn(session, full=False):
     # Only use metadata explicitly published by this pane, not another Pi session in the same directory.
-    provider, filename, request = pi_pane_settings(session['name'])
+    provider, filename, request = pi_pane_settings(session['name'], session)
     if provider:
         session['model_provider'] = provider if re.fullmatch(r'[\w.-]+', provider) and provider != '-' else None
     session['preview'], session['preview_at'] = request, None  # the extension does not publish when it was sent
@@ -627,15 +729,34 @@ def update_pi_turn(session, full=False):
         return
     try:
         info = path.stat()
-        preview, reply, selection, session_id, _, preview_at, text = pi_transcript(path, info.st_mtime_ns, info.st_size)
+        preview, finals, selection, session_id, _, preview_at, links = pi_transcript(path, info.st_mtime_ns, info.st_size)
+
+        def evidence(status, ident):
+            if session.get('private') and ident in links:
+                status['citations'] = [r for pid, name, r in links[ident].values()
+                    if session.get('name') == 'assistant-' + str(name)
+                    and hashlib.sha256(f"{session['pane']}:{pid}".encode()).hexdigest()[:24] == session['run']][:5]
+            return status
         if preview:
             session['preview'], session['preview_at'] = preview, preview_at
         if session_id:
-            session['reply'] = reply_status.reply_status(f'pi:{path}', (*reply, None, text) if full and reply else reply)
+            scope = f'pi:{path}'
+            reply = None
+            if finals:
+                ident, stamp, text, followed = finals[0]
+                session['_pi_stopped'] = not followed
+                reply = (ident, stamp, None if followed else reply_status.excerpt(text))
+                if full:
+                    reply += (None, text)
+            session['reply'] = evidence(reply_status.reply_status(scope, reply), finals[0][0] if finals else None)
         # Older instances of the extension only publish the transcript path. The footer may omit
         # the provider, so match the recorded selection against the visible model before using it.
         if not provider and not session.get('model_provider') and selection and selection[1] == session.get('model'):
             session['model_provider'] = selection[0]
+        if full and session_id:
+            # Only the Telegram watcher consumes this iterator. Never put history into a web session row.
+            return ((evidence(reply_status.reply_status(scope, (ident, stamp, None, None, text)), ident), followed)
+                    for ident, stamp, text, followed in finals)
     except FileNotFoundError:
         # Pi has a session path before persisting the first turn.
         session['reply'] = reply_status.reply_status(f'pi:{path}')
@@ -643,13 +764,106 @@ def update_pi_turn(session, full=False):
         pass  # concurrent rewrite; retry on the next poll
 
 
+def ask_agy(session, action, **fields):
+    process = session.get('_agent_process')
+    if not process:
+        return {'error': 'Antigravity 会话还没就绪，请稍后再试。'}
+    try:
+        return agy_session.request(DATA.resolve() / 'agy', process[0], action, **fields)
+    except (OSError, ValueError):
+        return {'error': 'Antigravity 会话连接不上，请稍后重试或新建会话。'}
+
+
+def update_agy_turn(session, full=False):
+    state = ask_agy(session, 'status', full=full)
+    if 'error' in state:
+        if session.get('agy_native'):
+            session.update(activity=state['error'], state='unknown', agy_unavailable=True)
+        return None, False
+    if session.get('agy_native'):
+        session['agy_review'] = bool(state.get('review'))
+        if state.get('review'):
+            session['activity'] = '等待你确认'
+        elif state.get('warning'):
+            session['activity'] = state['warning']
+            session['agy_warning'] = True
+        if full:
+            scope = 'agy:' + state['scope']
+            session['_agy_finals'] = [
+                (reply_status.reply_status(scope, (r['id'], r['at'], r['excerpt'], None, r['text'])), True)
+                for r in reversed(state.get('finals', []))]
+    last, asked = state['last'], state['asked']
+    session.update(preview=state['preview'], preview_at=asked, state='busy' if state['working'] else 'idle',
+                   model=state.get('model'), effort=state.get('effort'))
+    if state['working']:
+        session['activity_at'] = asked
+        if state.get('cancelling'):
+            session['activity'] = '正在取消'
+        elif state.get('draft'):
+            session['draft_answer'] = state['draft']
+    elif state.get('pending'):
+        session['activity'] = '已定位原历史，等待下一条消息验证续接'
+    result = (last['id'], last['at'], None if state['working'] else last['excerpt'], asked) if last else (None, None, None, asked)
+    if full and last:
+        result += (last['text'],)
+    reply = reply_status.reply_status('agy:' + state['scope'], result)
+    if last and last['error']:
+        reply['error'] = True
+    session['reply'] = reply
+    return reply, state['working']
+
+
+def agy_choice_menu(raw):
+    return agy_native.choice_open(clean(raw))
+
+
+def agy_send_key(session, name, key):
+    if key not in agy_native.REVIEW_KEYS:
+        return {'error': '不支持这个按键。'}
+    result = ask_agy(session, 'key', key=key)
+    # Compatibility with an already-running pre-update agy_native wrapper: fall back to tmux send-keys
+    # only after verifying the pane is actually showing a confirmation/choice prompt.
+    if result.get('error') == '不支持的原生操作。':
+        state = ask_agy(session, 'status')
+        if state.get('review') or agy_choice_menu(screen(name)):
+            send_keys(name, key, pause=0)
+            return {}
+        return {'error': '当前没有待确认的选项，未发送按键。'}
+    return result
+
+
+def agy_display(session, raw):
+    if session.get('agy_unavailable'):
+        return session['activity']
+    # Never mirror a login prompt, OAuth callback, or account banner into a chat.
+    if re.search(r'(?i)select login method|signing in|authorization code|accounts\.google\.com', raw):
+        return agy_session.LOGIN
+    return '\n'.join(l for l in raw.splitlines() if not (
+        agy_login.looks_like_code(l.lstrip(' >')) or ' (Antigravity ' in l or l.startswith('Agent Chat · '))).rstrip()
+
+
 def session_snapshot(session, raw):
+    if session.get('read_only'):
+        session.pop('_agent_process', None)
+        return '此 AGY 窗口不是平台工作会话，请在原终端操作。'
+    if session['agent'] == 'agy':
+        update_agy_turn(session)
+        session.pop('_agent_process', None)
+        session['choice'] = bool(session.get('agy_native') and (session.get('agy_review') or agy_choice_menu(raw)))
+        if session['choice'] and not session.get('activity'):
+            session['activity'] = '等待你确认'
+        return agy_display(session, raw) if session.get('agy_native') else raw.rstrip()
     process = session.pop('_agent_process', None)
+    if process and session['agent'] in native_commands.COMMANDS:
+        session['commands'] = native_commands.COMMANDS[session['agent']]
     text = clean(keep_message_gaps(raw, session['agent']) if session['agent'] not in (None, 'pi') else raw)
     working = None
     if session['agent'] and session['agent'] != 'pi' and session['state'] != 'exited':
         # The CLI's own records decide when it exposes them; the screen is the fallback.
-        reply, working = reply_status.native_status(session['agent'], process, Path.home())
+        target = {'activity_target': session} if session['agent'] == 'codex' else {}
+        reply, working = reply_status.native_status(session['agent'], process, Path.home(), **target)
+        if working and bridge and bridge.recovery.stale_busy(session['run']):
+            working = busy(raw, session['agent'])
         if reply is not None:
             session['reply'] = reply
     if session['state'] != 'exited':
@@ -663,13 +877,35 @@ def session_snapshot(session, raw):
         session['effort_label'] = ASTRA_EFFORT_LABELS.get(session['effort'])
     if session['agent'] == 'pi' and session['state'] != 'exited':
         update_pi_turn(session)
+        session['state'] = 'busy' if pi_working(session, raw) else 'idle'
+    if session.get('choice'):
+        session['activity'] = '等待你选择'
+    elif session['state'] == 'busy' and bridge and cancelling(bridge.web_topic(session)):
+        session['activity'] = '正在取消'
+    elif session['state'] != 'busy':
+        session.pop('activity', None)
+        session.pop('activity_at', None)
+    if historical_reply(session):
+        session['reply']['history'] = True
     return text
+
+
+def cancelling(topic):
+    return bool(topic and topic.get('cancelled') and topic['cancelled'] == (topic.get('anchor') or {}).get('turn'))
+
+
+def historical_reply(session):
+    # The tmux key changed, not the answer. Do not re-badge a reply already delivered before recovery.
+    reply = session.get('reply')
+    return bool(bridge and reply and reply.get('id') and
+                (bridge.web_topic(session) or {}).get('restored_reply') == reply['id'])
 
 
 def completed_replies():
     """The background watcher uses the same completion records as the UI, without capturing scrollback."""
     replies = {}
-    for session in list_sessions():
+    rows = list_sessions()
+    for session in bridge.recovery.visible(rows) if bridge else rows:
         agent = session['agent']
         if not agent or session['state'] == 'exited':
             continue
@@ -678,12 +914,14 @@ def completed_replies():
             update_pi_turn(session)
             if session.get('reply'):
                 try:
-                    session['state'] = 'busy' if busy(screen(session['name']), agent) else 'idle'
+                    session['state'] = 'busy' if pi_working(session, screen(session['name'])) else 'idle'
                 except (RuntimeError, subprocess.SubprocessError):
                     pass  # The pane can change or exit while we are reading it.
+        elif agent == 'agy':
+            update_agy_turn(session)
         else:
             session['reply'], _ = reply_status.native_status(agent, session['_agent_process'], Path.home())
-        replies[key] = push_badge.reply_ref(session)
+        replies[key] = None if historical_reply(session) else push_badge.reply_ref(session)
     return replies
 
 
@@ -905,10 +1143,20 @@ def pi_editor_text(text):
     return None
 
 
-def slash(name, command, *, agent=None):
+def slash(name, command, *, agent=None, before_enter=None):
     """Type a slash command into an empty input box. If a draft is already sitting there (typed in the
     terminal, or a message the CLI has not taken yet), the command would be glued onto it and sent as a
     prompt -- seen with Codex on 2026-11-14 -- so what was typed is taken back and the action refused."""
+    if agent == 'agy':
+        session = find_session(name)
+        if session['agent'] != agent or command != AGENTS[agent]['new']:
+            raise RuntimeError('Antigravity 不支持这项操作。')
+        result = ask_agy(session, 'new')
+        if before_enter and not result.get('error'):
+            before_enter()
+        if result.get('error'):
+            raise RuntimeError(result['error'])
+        return
     before = screen(name)
     if agent == 'pi' and busy(before, agent):
         raise RuntimeError('Pi 正在处理消息，请等这轮结束后再试')
@@ -921,12 +1169,16 @@ def slash(name, command, *, agent=None):
     after = screen(name)
     if agent == 'pi':
         ready = pi_editor_text(after) == command
+    elif agent == 'codex' and command == '/compact':
+        ready = any(line.strip() == '› ' + command for line in after.rstrip().splitlines()[-12:])
     else:
         ready = any(re.fullmatch(r'[│|]?\s*[❯›>]\s*' + re.escape(command) + r'(\s.*)?', line.strip())
                     for line in after.splitlines() if command in line)
     if not ready:
         send_keys(name, *(['BSpace'] * len(command)), pause=0.02)
         raise RuntimeError('输入框里有还没发送的内容，请先发送或清空后再试')
+    if before_enter:
+        before_enter()
     tmux('send-keys', '-t', target(name), 'Enter')
 
 
@@ -1065,8 +1317,47 @@ def codex_options(session):
             'effort_note': note}
 
 
+def agy_options(session, kind, value=None):
+    """Preview a menu or validate and apply a choice under the caller's session lock."""
+    state = ask_agy(session, 'status')
+    if 'error' in state:
+        raise RuntimeError(state['error'])
+    if state['working']:
+        raise RuntimeError('Antigravity 正在回答，请等这一轮结束。')
+    if 'model' not in state:
+        raise RuntimeError('这是旧版 Antigravity 会话，请新建会话后切换。')
+    command, cwd = AGENTS['agy']['command'], DATA.resolve() / 'agy' / 'workspace'
+    model, effort = state['model'], state['effort']
+    extra = {}
+    if kind == 'model':
+        choices = model_catalogs.agy_models(command, cwd)
+        if value is None:
+            current = {'model': model, 'effort': effort} if model else model_catalogs.agy_selection(command, cwd)
+            return {'models': choices, 'current': current}
+        if not any(item['id'] == value for item in choices):
+            raise RuntimeError('Antigravity 模型列表已变化，请重新选择。')
+        selection = model_catalogs.agy_selection(command, cwd, value, effort if value == model else None)
+        if session.get('agy_native'):
+            extra['catalog'] = {item['label'].lower(): item['id'] for item in choices}
+    else:
+        options = model_catalogs.agy_efforts(command, cwd, model, effort)
+        if value is None:
+            return options
+        if not any(item['id'] == value for item in options['efforts']):
+            raise RuntimeError('Antigravity 当前模型不支持这个档位，请重新选择。')
+        if not model:
+            model = model_catalogs.agy_selection(command, cwd)['model']
+        selection = model_catalogs.agy_selection(command, cwd, model, value)
+    result = ask_agy(session, 'select', **selection, **extra)
+    if 'error' in result:
+        raise RuntimeError(result['error'])
+    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} agy {kind} selected=1", flush=True)
+
+
 def model_options(session):
     agent = session['agent']
+    if agent == 'agy':
+        return agy_options(session, 'model')
     if agent == 'codex':
         return codex_options(session)
     cwd = tmux('display-message', '-p', '-t', target(session['name']), '#{pane_current_path}').rstrip('\n')
@@ -1097,6 +1388,10 @@ def model_options(session):
 
 def set_model(session, model):
     name, agent = session['name'], session['agent']
+    if agent == 'agy':
+        if not isinstance(model, str):
+            raise ValueError('unknown model')
+        return agy_options(session, 'model', model)
     # CodeBuddy 2.187 opens its model menu mid-answer but ignores Enter there, so the menu stayed open
     # (2026-12-06). Claude and Codex switch mid-answer; Pi is refused in slash().
     if agent == 'codebuddy' and busy(screen(name), agent):
@@ -1186,6 +1481,10 @@ def walk_to_level(name, menu):
 
 def set_effort(session, effort):
     name, agent = session['name'], session['agent']
+    if agent == 'agy':
+        if not isinstance(effort, str):
+            raise ValueError('unknown effort')
+        return agy_options(session, 'effort', effort)
     levels = (codex_options(session) if agent == 'codex' else models()[agent])['efforts']
     option = next((e for e in levels if e['id'] == effort), None)
     if not option:
@@ -1224,21 +1523,161 @@ def remember(name, **fields):
         save('sessions.json', meta)
 
 
-def create_session(agent, nickname):
+def agy_projects():
+    choices = [str(Path.home().resolve())]
+    choices.extend(s.get('project') for s in load('sessions.json', {}).values() if s.get('agent') == 'agy')
+    try:
+        choices.extend(agy_native.project_settings(Path.home()).get('trustedWorkspaces', []))
+    except (OSError, ValueError):
+        pass
+    projects = []
+    for value in choices:
+        try:
+            path = str(agy_native.project(value))
+        except ValueError:
+            continue
+        if path not in projects:
+            projects.append(path)
+    return projects[:10]
+
+
+PRIVATE_TRUST_SECONDS = 120
+PANE_IDENTITY = '#{pid}:#{start_time}:#{session_id}:#{pane_id}:#{pane_pid}'
+
+
+def discard_private_start(name, run, ident):
+    """Only this launch's unattached, never handed-off candidate. Keep the project and journal."""
+    current = tmux('display-message', '-p', '-t', target(name),
+                   PANE_IDENTITY + '\t#{AC_PRIVATE}\t#{session_attached}\t#{session_windows}\t#{window_panes}',
+                   check=False).rstrip('\n')
+    fields = current.split('\t')
+    if fields[0].strip(':'):
+        if fields != [ident, run, '0', '1', '1']:
+            print('AgentsBot startup: retained changed or attached candidate', flush=True)
+            return
+        # The immutable pane id cannot address a replacement session with the same name.
+        tmux('kill-pane', '-t', ident.split(':')[3])
+    with state_lock:
+        meta = load('sessions.json', {})
+        if meta.get(name, {}).get('private_run') == run:
+            del meta[name]
+            save('sessions.json', meta)
+    print('AgentsBot startup: discarded=1', flush=True)
+
+
+def await_private_start(name, run, base, ident):
+    pid = int(ident.rsplit(':', 1)[1])
+    pane = hashlib.sha256(ident.encode()).hexdigest()[:24]
+    deadline, waiting = time.monotonic() + 15, False
+    while time.monotonic() < deadline:
+        current = tmux('display-message', '-p', '-t', target(name),
+                       PANE_IDENTITY + '\t#{AC_PRIVATE}\t#{@agent-chat-pi-id}\t#{@agent-chat-pi-cwd}\t#{@agent-chat-pi-session}',
+                       check=False).rstrip('\n').split('\t')
+        if current[:2] != [ident, run]:
+            raise RuntimeError('私人 Pi 启动窗口已退出或变化，未接管。')
+        if (len(current) == 5 and recovery.ID.fullmatch(current[2]) and current[3] == str(base / 'project')
+                and Path(current[4]).parent == base / 'sessions' and current[4].endswith(current[2] + '.jsonl')):
+            remember(name, private_pane=pane, private_pid=pid)
+            if find_session(name).get('dialog') == base.name:
+                print('AgentsBot startup: verified=1 trust_prompt=%d' % waiting, flush=True)
+                return name
+            break
+        if not waiting and not current[2] and 'Trust project folder?' in screen(name):
+            # User alone answers the native menu. Keep this window out of both Bot scanners.
+            waiting = True
+            deadline = time.monotonic() + PRIVATE_TRUST_SECONDS
+            channel = getattr(bridge, 'personal', None)
+            if channel and channel.verified.is_set():
+                channel.trust_waits.add(name)
+                channel.notice(None, '私人 Pi 需要确认项目资源。请在 %d 秒内用 Termius 打开 %s，'
+                               '在原提示选择是否信任。按 Esc 可本次不加载项目资源。无需重复新建或恢复。'
+                               % (PRIVATE_TRUST_SECONDS, name))
+        time.sleep(.2)
+    if waiting:
+        raise telegram_bridge.Refused('私人 Pi 项目确认超时，未接管。请在准备好操作原终端后重试。')
+    raise RuntimeError('私人 Pi 尚未完成身份核对，未接管。')
+
+
+def create_private(nickname, *, candidate=None, resume=None, account=None):
+    channel = getattr(bridge, 'personal', None)
+    if channel and channel.trust_waits and not candidate:
+        raise telegram_bridge.Refused('私人 Pi 正在等待项目确认，请先处理主聊天里的提示。')
+    dialog = resume[0]['dialog'] if resume else secrets.token_hex(12)
+    base = private_pi.folder(Path.home(), dialog)
+    with private_actions.brain(Path.home()).locked() as db:
+        private_actions.brain(Path.home()).active(db,dialog)
+        account = account or private_accounts.ref_for(db,dialog)
+        if account and account not in {private_accounts.Binding(**v).ref for v in db.get('accounts',{}).get('slots',{}).values()}:
+            raise telegram_bridge.Refused('话题原账号已变更，需核对。')
+    if not resume:
+        base.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        base.mkdir(mode=0o700)
+    run = secrets.token_hex(12)
+    name = 'assistant-' + run[:12]
+    # Register the intent before the pane becomes visible to either scanner.
+    remember(name, agent='pi', nickname=(nickname or '').strip()[:40] or '私人助手',
+             private_run=run, dialog=dialog, native_pi=True, account=account)
+    command = AGENTS['pi']['command']
+    if resume:
+        command = recovery.resume_command(command, 'pi', *resume)
+    else:
+        command = private_profiles.launch(private_actions.brain(Path.home()),AGENTS['pi'].get('private_command', command))
+    args = private_pi.command(base, command, account)
+    env = ['-e', 'AC_PRIVATE=' + run]
+    if candidate:
+        env += ['-e', 'AC_RECOVERY=' + candidate]
+    ident = tmux('new-session', '-d', '-s', name, '-x', str(PANE_WIDTH), '-y', '50',
+                 '-P', '-F', PANE_IDENTITY,
+                 '-c', str(Path.home()), *env, 'zsh', '-ic', 'exec ' + shlex.join(map(str, args))).strip()
+    try:
+        return await_private_start(name, run, base, ident)
+    except (KeyError, OSError, RuntimeError, ValueError, subprocess.SubprocessError, telegram_bridge.Refused):
+        discard_private_start(name, run, ident)
+        raise
+    finally:
+        if channel:
+            channel.trust_waits.discard(name)
+
+
+def create_session(agent, nickname, *, candidate=None, resume=None, project=None, account=None):
     if agent != SHELL_ONLY and agent not in AGENTS:
         raise ValueError('unknown agent')
     nickname = (nickname or '').strip()[:40]
-    # The tmux session takes the nickname (tmux itself turns '.' and ':' into '_'), so Termius shows the same name.
+    # Keep the display nickname, but never create a tmux target the API and bridge cannot look up.
     supplied_name = re.sub(r'[\s.:]+', '-', nickname).strip('-')
-    if nickname and not supplied_name:
+    if nickname and (not NAME_RE.fullmatch(supplied_name) or supplied_name.startswith('assistant-')):
         supplied_name = 'web-' + agent + '-' + secrets.token_hex(3)
 
-    launch_args = ['-c', str(Path.home())]
+    work = agy_native.project(project) if agent == 'agy' and project is not None else None
+    launch_args = ['-c', str(work) if work else resume[0]['cwd'] if resume else str(Path.home())]
+    if candidate:
+        launch_args += ['-e', 'AC_RECOVERY=' + candidate]
     prefix = 'zsh' if agent == SHELL_ONLY else agent
+    chosen_account = account
     if agent != SHELL_ONLY:
         command = AGENTS[agent]['command']
+        if resume and agent != 'agy':
+            command = recovery.resume_command(command, agent, *resume)
         if agent == 'pi':
             command += ' --extension ' + shlex.quote(str(ROOT / 'pi-session-status.ts'))
+            if chosen_account is None:
+                chosen_account = private_accounts.active_ref_if_exists(Path.home())
+            if chosen_account:
+                import account_login
+                command = 'exec ' + shlex.join(map(str, account_login.pi_command(command, chosen_account)))
+        elif agent == 'codex':
+            if chosen_account is None:
+                chosen_account = (resume[0].get('codex_account') if resume
+                                  else private_accounts.active_ref_if_exists(Path.home()))
+            if chosen_account and chosen_account.startswith('B:'):
+                import account_login
+                command = account_login.codex_command(private_actions.brain(Path.home()), command, chosen_account)
+        elif work:
+            command = agy_native.launcher(DATA.resolve() / 'agy', shlex.split(command), work,
+                                          resume[0] if resume else None)
+        elif agent == 'agy':
+            args = [sys.executable, str(ROOT / 'agy_session.py'), str(DATA.resolve() / 'agy'), *shlex.split(command)]
+            command = 'exec ' + shlex.join(args)
         launch_args = ['-x', str(PANE_WIDTH), '-y', '50', *launch_args, 'zsh', '-ic', command]
 
     # tmux checks the name at creation, including races with other requests or terminals.
@@ -1259,8 +1698,11 @@ def create_session(agent, nickname):
     if agent == SHELL_ONLY:
         remember(name, nickname=nickname or name)
         return name
-    remember(name, agent=agent, nickname=nickname or name)
-    if agent != 'pi':
+    extra = {'project': str(work)} if work else {}
+    if chosen_account:
+        extra['account'] = chosen_account
+    remember(name, agent=agent, nickname=nickname or name, **extra)
+    if not candidate and agent not in ('pi', 'agy'):
         threading.Thread(target=accept_trust_prompt, args=(name,), daemon=True).start()
     return name
 
@@ -1333,8 +1775,36 @@ def deliver_message(name, body, session=None):
         source = body['voice_session']
         if (not isinstance(source, dict) or not session['agent'] or session['dead']
                 or not session['_agent_process'] or session['state'] == 'exited'
-                or source.get('agent') != session['agent'] or source.get('created') != session['created']):
+                or source.get('agent') != session['agent'] or source.get('created') != session['created']
+                or (bridge or source.get('run')) and source.get('run') != session.get('run')
+                or bridge and session.get('candidate') in bridge.recovery.candidates()
+                or bridge and 'binding' in source and source['binding'] != (bridge.web_binding(session) or '')):
             return 409, {'code': 'VOICE_SESSION_CHANGED', 'error': 'Agent 会话已变化，语音文字未发送。'}
+    # Do not let paste, batch, a caption or transcription become an unconfirmed TUI command.
+    if session.get('read_only'):
+        return 409, {'error': '不是平台工作会话，请在原终端操作。'}
+    if session.get('private'):
+        if agy_login.looks_like_code(text):
+            return 400, {'error': agy_login.PRIVATE}
+        if session['attached'] or text.lstrip().startswith('!'):
+            return 409, {'error': '请断开接管终端后发送普通消息，不接受直接执行 Shell 命令。'}
+        text = private_pi.receive(Path(session['project']), UPLOADS, text)
+    if session['agent'] and session['agent'] != 'agy' and (
+            re.match(r'^/[\w-]+(?![\w/-])', text.lstrip()) or re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', text)):
+        return 409, {'error': '请从「命令」菜单或 Telegram /commands 使用支持的命令，不支持直接透传。'}
+    if bridge:
+        bridge.recovery.before_input(bridge.web_topic(session), 'send')
+    if session['agent'] == 'agy':
+        if agy_login.looks_like_code(text) or text.strip().startswith('/login '):
+            return 400, {'error': agy_login.PRIVATE}
+        if text.strip() in ('/login', 'agy login'):
+            return 409, {'error': '请刷新网页，点 AGY 对话上方的「登录」。'}
+        result = ask_agy(session, 'send', text=text)
+        if result.get('error'):
+            return 409, result
+        with state_lock:
+            sent.append(message_id); del sent[:-200]
+        return 200, ({'queued': result['queued']} if result.get('queued') else {})
     view = screen(name) if from_voice or session['agent'] in ('codex', 'pi') else ''
     if session['agent'] == 'codex':
         if codex_warnings_view(view):
@@ -1511,15 +1981,47 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == '/api/push':
                 return self.reply(200, {'key': badges.key, **self.badge_state()} if badges and not self.direct() else {})
+            if path == '/api/private-quota':
+                owner = getattr(bridge,'personal',None)
+                if not owner or not owner.verified.is_set() or owner.stopped.is_set():
+                    return self.reply(409, {'error':'私人助手尚未核验。'})
+                return self.reply(200, {'items':telegram_bridge.private_controls.waiting_cards(owner)})
+            if path == '/api/accounts':
+                import account_handoff
+                name = parse_qs(self.path.partition('?')[2]).get('session', [''])[0]
+                session = None
+                if name:
+                    try:
+                        session = find_session(name)
+                    except KeyError:
+                        session = None
+                owner = None
+                bound = None
+                if bridge and session:
+                    owner = getattr(bridge, 'personal', None) if session.get('private') else getattr(bridge, 'work', bridge)
+                    if owner and hasattr(owner, 'web_topic'):
+                        bound = owner.web_topic(session)
+                try:
+                    result = account_handoff.usage(owner or bridge, session, bound, 'view', memory=private_actions.brain(Path.home()))
+                except (private_actions.Conflict, telegram_bridge.Refused) as exc:
+                    return self.reply(409, {'error': str(exc)})
+                return self.reply(200, result)
+            if path == '/api/archives':
+                return self.reply(200, {'items': bridge.archives() if bridge else []})
             if path == '/api/sessions':
                 rows = list_sessions()
+                if bridge:
+                    rows = bridge.recovery.visible(rows)
                 for row in rows:
+                    row.pop('candidate', None)
+                    if bridge:
+                        row['binding'] = bridge.web_binding(row)
                     if row['state'] == 'exited':
                         row.pop('_agent_process', None)
                         continue
                     text = session_snapshot(row, capture(row['name']))
                     reply = row.get('reply') or {}
-                    if row['agent'] and row['agent'] != 'pi':
+                    if row['agent'] and row['agent'] not in ('pi', 'agy'):
                         # The text is read from the screen, its time from the CLI's record of the same message.
                         row['preview'], row['preview_at'] = last_request(drop_composer(text, row['agent'])), reply.get('asked_at')
                     # Once the agent has answered, the card shows the start of the answer until the user sends
@@ -1528,13 +2030,15 @@ class Handler(BaseHTTPRequestHandler):
                         row['preview'], row['preview_at'] = reply['excerpt'], reply['at']
                 return self.reply(200, {'sessions': rows, 'agents': {k: v['label'] for k, v in AGENTS.items()},
                                         'options': models(), 'usage_supported': True,
+                                        'assistant': bool(getattr(bridge, 'personal', None) and bridge.personal.verified.is_set()),
+                                        'agy_projects': agy_projects() if AGY_WORK else None,
+                                        'recoveries': bridge.recovery.cards() if bridge else [],
                                         'transcription_supported': voice_transcription.configuration(DATA) is not None,
                                         **self.badge_state()})
-            match = re.fullmatch(r'/api/usage/(codex|claude)', path)
+            match = re.fullmatch(r'/api/usage/(codex|claude|agy)', path)
             if match:
                 agent = match.group(1)
-                reader = model_catalogs.codex_usage if agent == 'codex' else model_catalogs.claude_usage
-                return self.reply(200, reader(AGENTS[agent]['command'], Path.home()))
+                return self.reply(200, model_catalogs.usage(agent, AGENTS[agent]['command'], Path.home()))
             match = re.fullmatch(r'/api/sessions/([^/]+)/options', path)
             if match:
                 session = find_session(match.group(1))
@@ -1542,6 +2046,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(409, {'error': 'Agent 没有在这个会话里运行'})
                 if session['agent'] == 'pi':
                     return self.reply(409, {'error': 'Pi 使用终端里的 /model 和 /thinking 菜单'})
+                if session['agent'] == 'agy' and parse_qs(self.path.partition('?')[2]).get('kind') == ['effort']:
+                    return self.reply(200, agy_options(session, 'effort'))
                 return self.reply(200, model_options(session))
             match = re.fullmatch(r'/api/sessions/([^/]+)/voice', path)
             if match:
@@ -1552,13 +2058,20 @@ class Handler(BaseHTTPRequestHandler):
             match = re.fullmatch(r'/api/sessions/([^/]+)/output', path)
             if match:
                 session = find_session(match.group(1))
+                if bridge and session.get('candidate') in bridge.recovery.candidates():
+                    raise KeyError('not ready')
+                session.pop('candidate', None)
+                if bridge:
+                    session['binding'] = bridge.web_binding(session)
                 raw = capture(session['name'])
                 cleaned = session_snapshot(session, raw)
                 if session.get('agent') == 'pi':
                     # Only the page's copy: the menu check above must not read "› 1." in a message as a menu.
                     marked = mark_pi_messages(raw, *pi_user_messages(session['name']))
                     cleaned = clean(drop_pi_editor(marked) if session['state'] != 'exited' else marked)
-                if session.get('agent') and session['state'] != 'exited':
+                    cleaned = re.sub(r'(?m)^ *Session Info\s*\n(?: *Name: [^\n]*\n)?\s*File: [\s\S]{1,4096}?^ *ID: [0-9a-f-]{36}\s*\n(?=\s*Messages\s*\n)',
+                                     'Session Info\n', cleaned)
+                if session.get('agent') not in (None, 'agy') and session['state'] != 'exited':
                     cleaned = drop_composer(cleaned, session['agent'])
                 # The phone polls every second; when the screen is unchanged only the small session header is sent.
                 # The page asks with have=<version>; a page loaded before patches existed asks with since=.
@@ -1604,32 +2117,163 @@ class Handler(BaseHTTPRequestHandler):
                 badge = badges.disable(self.login_id()) if badges else None
                 return self.reply(200, {'badge': badge} if badge else {},
                                   headers=[('Set-Cookie', COOKIE + '=; Max-Age=0' + self.cookie_flags())])
+            if path in ('/api/private-review','/api/private-skills'):
+                owner = getattr(bridge,'personal',None)
+                if not owner or not owner.verified.is_set() or owner.stopped.is_set():
+                    return self.reply(409, {'error':'私人助手尚未核验。'})
+                try:
+                    handler = skill_card.manage if path == '/api/private-skills' else private_inbox.execute
+                    result = handler(owner,body)
+                except private_actions.Conflict as exc:
+                    return self.reply(409,{'error':str(exc)})
+                return self.reply(200,result)
             if path == '/api/push':
                 return self.push(body)
+            if path == '/api/accounts':
+                import account_handoff
+                name = body.get('session')
+                session = None
+                if isinstance(name, str) and name:
+                    try:
+                        session = find_session(name)
+                    except KeyError:
+                        session = None
+                owner = None
+                bound = None
+                if bridge and session:
+                    owner = getattr(bridge, 'personal', None) if session.get('private') else getattr(bridge, 'work', bridge)
+                    if owner and hasattr(owner, 'web_topic'):
+                        bound = owner.web_topic(session)
+                try:
+                    result = account_handoff.usage(
+                        owner or bridge, session, bound, body.get('op', 'view'),
+                        memory=private_actions.brain(Path.home()),
+                        slot=body.get('slot'), confirmed=bool(body.get('confirmed')))
+                except (private_actions.Conflict, telegram_bridge.Refused) as exc:
+                    return self.reply(409, {'error': str(exc)})
+                return self.reply(200, result)
+            if path == '/api/recovery':
+                if not bridge or not isinstance(body.get('id'), str) or not isinstance(body.get('action'), str):
+                    return self.reply(409, {'error': '恢复入口不可用，请刷新。'})
+                try:
+                    if body['id'].startswith('job:'):
+                        owner = getattr(bridge,'personal',None)
+                        if not owner or not owner.verified.is_set() or owner.stopped.is_set():
+                            return self.reply(409, {'error':'私人助手尚未核验。'})
+                        result = telegram_bridge.private_controls.job_action(owner,body['id'],body['action'])
+                    else:
+                        result = bridge.recovery.perform(body['id'], body['action'], body.get('confirmed'))
+                except telegram_bridge.telegram_api.TelegramError:
+                    return self.reply(503, {'error': '话题操作未确认，请刷新查看。'})
+                return self.reply(200, result)
             if path == '/api/sessions':
+                if body.get('agent') == 'assistant':
+                    if not getattr(bridge, 'personal', None) or not bridge.personal.verified.is_set():
+                        return self.reply(409, {'error': '私人 Bot 尚未通过身份核验。'})
+                    return self.reply(200, {'name': create_private(body.get('nickname'))})
+                if body.get('agent') == 'agy' and AGY_WORK:
+                    try:
+                        name = create_session('agy', body.get('nickname'), project=body.get('project') or str(Path.home().resolve()))
+                    except ValueError as exc:
+                        return self.reply(400, {'error': str(exc)})
+                    return self.reply(200, {'name': name})
                 return self.reply(200, {'name': create_session(body.get('agent'), body.get('nickname'))})
-            match = re.fullmatch(r'/api/sessions/([^/]+)/(send|key|model|effort|new|kill|rename)', path)
+            match = re.fullmatch(r'/api/sessions/([^/]+)/(send|key|model|effort|new|kill|rename|agy-login|native|memory|history)', path)
             if not match:
                 return self.reply(404, {'error': 'not found'})
-            session, action = find_session(match.group(1)), match.group(2)
-            name = session['name']
-            if action == 'rename':
-                remember(name, nickname=str(body.get('nickname') or '').strip()[:40] or name)
-                return self.reply(200, {})
-            if action == 'kill':
-                if body.get('confirm') != name:
-                    return self.reply(400, {'error': '需要确认'})
-                close_session(name)
-                return self.reply(200, {})
+            name = match.group(1)
+            action = match.group(2)
             # One writer at a time per session: a second phone or tab waits its turn instead of interleaving keys.
             lock = session_lock(name)
             if not lock.acquire(timeout=20):
                 return self.reply(409, {'error': '这个会话正在处理另一次操作，请稍后再试'})
             try:
+                session = find_session(name)
+                target = body.get('voice_session') if isinstance(body.get('voice_session'), dict) else body
+                if ((bridge or target.get('run')) and target.get('run') != session.get('run')
+                        or bridge and (session.get('candidate') in bridge.recovery.candidates()
+                                       or (target.get('binding') or None) != bridge.web_binding(session))):
+                    return self.reply(409, {'error': '会话已经变化，请重新打开。'})
+                if action in ('memory', 'history'):
+                    if (not session.get('private') or not getattr(bridge, 'personal', None)
+                            or not bridge.personal.verified.is_set() or not body.get('run')
+                            or body.get('run') != session['run'] or body.get('binding') != bridge.web_binding(session)):
+                        return self.reply(409, {'error': '请在已核验的私人会话操作。'})
+                    try:
+                        if action=='memory' and body.get('action')=='accounts':
+                            import account_handoff
+                            owner = bridge.personal
+                            bound = owner.web_topic(session)
+                            op = body.get('op','view')
+                            if op in ('add','switch','unbind'):
+                                return self.reply(200,account_handoff.usage(
+                                    owner,session,bound,op,slot=body.get('slot'),confirmed=bool(body.get('confirmed'))))
+                            lock.release()
+                            try:
+                                result = account_handoff.usage(owner,session,bound,op)
+                            finally:
+                                lock.acquire()
+                            live = find_session(name)
+                            if (live.get('run')!=session['run'] or not owner.verified.is_set()
+                                    or owner is not bridge.personal or bridge.web_binding(live)!=body.get('binding')):
+                                return self.reply(409,{'error':'会话已变化，请重新查看额度。'})
+                        elif action == 'history':
+                            owner = bridge.personal
+                            lock.release()
+                            try:
+                                result = owner.history.query(body, session['dialog'])
+                            finally:
+                                lock.acquire()
+                            live = find_session(name)
+                            if (not live.get('private') or live.get('run') != body['run']
+                                    or live.get('dialog') != session['dialog'] or owner is not getattr(bridge, 'personal', None)
+                                    or not owner.verified.is_set() or bridge.web_binding(live) != body.get('binding')):
+                                return self.reply(409, {'error': '私人会话已变化，请重查。'})
+                        else:
+                            result = private_actions.execute(Path.home(), session, body)
+                    except private_actions.Conflict as exc:
+                        return self.reply(409, {'error': str(exc)})
+                    return self.reply(200, result)
+                if action == 'native':
+                    if (not body.get('run') or set(body) - {'run', 'binding', 'command', 'confirm'}
+                            or body.get('binding') != (bridge.web_binding(session) if bridge else None)):
+                        return self.reply(409, {'error': '会话或命令参数已变化。'})
+                    result = native_commands.execute(sys.modules[__name__], session, body.get('command'), body.get('confirm'))
+                    return self.reply(200, result)
+                if action == 'rename':
+                    remember(name, nickname=str(body.get('nickname') or '').strip()[:40] or name)
+                    return self.reply(200, {})
+                if action == 'kill':
+                    if body.get('confirm') != name or not body.get('run'):
+                        return self.reply(409, {'error': '请刷新并重新确认关闭。'})
+                    if bridge:
+                        bridge.close_web(session, body.get('binding'))
+                    else:
+                        close_session(name)
+                    return self.reply(200, {})
+                if session.get('read_only'):
+                    return self.reply(409, {'error': '不是平台工作会话，请在原终端操作。'})
                 if action == 'key':
                     key = body.get('key')
                     if key not in KEYS:
                         return self.reply(400, {'error': 'key not allowed'})
+                    if session['agent'] == 'agy':
+                        if session.get('agy_native'):
+                            if key in ('Escape', 'C-c'):
+                                state = ask_agy(session, 'status')
+                                if key == 'Escape' and (state.get('review') or agy_choice_menu(screen(name))):
+                                    result = agy_send_key(session, name, 'Escape')
+                                else:
+                                    result = ask_agy(session, 'cancel')
+                            else:
+                                result = agy_send_key(session, name, key)
+                            return self.reply(409 if result.get('error') else 200, result)
+                        if key not in ('Escape', 'C-c'):
+                            return self.reply(400, {'error': 'Antigravity 只支持用 Esc 或 Ctrl+C 取消。'})
+                        result = ask_agy(session, 'cancel')
+                        return self.reply(409 if result.get('error') else 200, result)
+                    if bridge and key in ('Escape', 'C-c'):
+                        bridge.recovery.before_input(bridge.web_topic(session), 'cancel')
                     notice = ''
                     if session['agent'] == 'codex' and (key == 'Enter' or key.isdigit()):
                         notice = codex_answer_key_notice(screen(name), key)
@@ -1641,11 +2285,28 @@ class Handler(BaseHTTPRequestHandler):
                 # commands below are only ever typed into an agent.
                 if action != 'send' and (session['state'] == 'exited' or not session['agent']):
                     return self.reply(409, {'error': 'Agent 没有在这个会话里运行'})
+                if action == 'agy-login':
+                    if session['agent'] != 'agy' or session['created'] != body.get('created') or not session['_agent_process']:
+                        return self.reply(409, {'error': '请在当前的 Antigravity 会话中登录。'})
+                    state = ask_agy(session, 'status')
+                    if state.get('error') and not (session.get('agy_native') and state['error'] == agy_session.LOGIN):
+                        return self.reply(409, {'error': state['error']})
+                    owner = (self.login_id(), name, session['created'], session['_agent_process'][0])
+                    try:
+                        result = google_login.request(AGENTS['agy']['command'], DATA.resolve() / 'agy' / 'workspace', owner, body)
+                        if session.get('agy_native') and result.get('logged_in'):
+                            outcome = ask_agy(session, 'logged_in')
+                            if outcome.get('error'):
+                                return self.reply(409, outcome)
+                    except RuntimeError as exc:
+                        return self.reply(409, {'error': str(exc)})
+                    return self.reply(200, result)
                 if action == 'send':
                     return self.reply(*deliver_message(name, body, session))
                 if action == 'new':
                     agent = session['agent']
-                    slash(name, AGENTS[agent]['new'], agent=agent)
+                    on_submit = (lambda: bridge.recovery.before_input(bridge.web_topic(session), 'new')) if bridge else None
+                    slash(name, AGENTS[agent]['new'], agent=agent, before_enter=on_submit)
                 elif session['agent'] == 'pi':
                     return self.reply(200, handle_pi_picker(name, action, body))
                 elif action == 'model':
@@ -1657,6 +2318,8 @@ class Handler(BaseHTTPRequestHandler):
                 lock.release()
         except (BrokenPipeError, ConnectionResetError):
             return
+        except telegram_bridge.Refused as exc:
+            return self.reply(409, {'error': str(exc)})
         except KeyError:
             return self.reply(404, {'error': '会话不存在或已关闭'})
         except (ValueError, json.JSONDecodeError):
@@ -1713,6 +2376,13 @@ class Handler(BaseHTTPRequestHandler):
             if (not NAME_RE.fullmatch(name) or agent not in AGENTS or not re.fullmatch(r'[0-9]{1,12}', created)
                     or not re.fullmatch(r'[A-Za-z0-9-]{1,80}', message_id)):
                 return self.reply(400, {'error': '录音的目标会话无效。'})
+            if agent == 'agy' and params.get('attach'):
+                try:
+                    native = find_session(name).get('agy_native')
+                except KeyError:
+                    native = False
+                if not native:
+                    return self.reply(400, {'error': 'Antigravity 不支持语音附带图片或文件。'})
             # Pictures and files picked for this message, already uploaded: one "图片：/文件：<path>" line each,
             # added after the transcript, as a text send does (2026-12-01).
             attach = params.get('attach', [])
@@ -1775,10 +2445,15 @@ class Handler(BaseHTTPRequestHandler):
             voice_lock.release()
         if name is None:
             return self.reply(200, {'text': text})
+        if agent == 'agy' and agy_login.looks_like_code(text):
+            return self.reply(400, {'error': agy_login.PRIVATE})
         text = '\n'.join([text, *attach])
         # The whole audio is on the Mac now. Deliver before writing a response, even if the
         # browser has suspended the page or gone away. Don't hold the session lock while transcribing.
-        message = {'text': text, 'id': message_id, 'voice_session': {'agent': agent, 'created': int(created)}}
+        params = parse_qs(self.path.partition('?')[2])
+        message = {'text': text, 'id': message_id, 'voice_session': {
+            'agent': agent, 'created': int(created), 'run': params.get('run', [None])[0],
+            'binding': params.get('binding', [''])[0]}}
         lock = session_lock(name)
         if not lock.acquire(timeout=20):
             return self.reply(409, {'error': '这个会话正在处理另一项操作，请稍后重试发送语音文字。', 'text': text})
@@ -1820,7 +2495,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    global badges
+    global badges, bridge
     if len(sys.argv) > 1 and sys.argv[1] == 'set-password':
         import getpass
         if not sys.stdin.isatty():
@@ -1848,7 +2523,7 @@ def main():
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         print('Agent Chat Web Push unavailable: ' + type(exc).__name__, flush=True)
     # The Telegram side, when DATA/telegram.json names the user and the keychain has the bot token.
-    telegram_bridge.start(sys.modules[__name__])
+    bridge = telegram_bridge.start(sys.modules[__name__])
     print('agent-chat listening on http://%s:%d%s' % (HOST, PORT, ' and this Mac\'s Tailscale address' if TAILNET else ''), flush=True)
     server.serve_forever()
 

@@ -19,6 +19,15 @@ class SessionNames(unittest.TestCase):
                 self.assertEqual(tmux.call_args.args[:4], ('new-session', '-d', '-s', name))
                 self.assertEqual(remember.call_args.kwargs['nickname'], name)
 
+    def test_display_nickname_cannot_make_the_pane_unaddressable(self):
+        for nickname in ('AGY-验收-1212', 'demo/bug', 'test?1'):
+            with self.subTest(nickname=nickname), patch.object(server, 'tmux') as tmux, \
+                    patch.object(server, 'remember') as remember:
+                name = server.create_session('agy', nickname)
+                self.assertIsNotNone(server.NAME_RE.fullmatch(name), name)
+                self.assertEqual(tmux.call_args.args[3], name)
+                self.assertEqual(remember.call_args.kwargs['nickname'], nickname)
+
     def test_every_agent_starts_100_columns_wide(self):
         for agent in server.AGENTS:
             with self.subTest(agent=agent), patch.object(server, 'tmux') as tmux, \

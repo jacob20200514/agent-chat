@@ -145,7 +145,8 @@ case "${1:-status}" in
   restart) launchctl kickstart -k "$DOMAIN/$LABEL" ;;
   status)  launchctl list | /usr/bin/grep "$LABEL" || echo "未运行"; curl -s --noproxy '*' -o /dev/null -w "本机 http %{http_code}\n" "http://127.0.0.1:$PORT/" || true; telegram_status ;;
   telegram-token) telegram_token ;;
+  assistant-token) "$(service_python)" -B "$REPO/private_setup.py" ;;
   passwd)  "$(service_python)" "$REPO/server.py" set-password ;;
   logs)    tail -n 50 "$DATA/server.log" ;;
-  *) echo "用法: agentchat install [--https-only]|enable-push|url|start|stop|restart|status|passwd|logs|telegram-token"; exit 2 ;;
+  *) echo "用法: agentchat install [--https-only]|enable-push|url|start|stop|restart|status|passwd|logs|telegram-token|assistant-token"; exit 2 ;;
 esac

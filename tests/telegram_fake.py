@@ -11,7 +11,8 @@ TOKEN = '123456:' + 'A' * 35
 
 
 class FakeTelegram:
-    def __init__(self):
+    def __init__(self, bot_id=1):
+        self.bot_id = bot_id
         self.lock = threading.Condition()
         self.updates = []
         self.calls = []          # (method, params) in order
@@ -92,7 +93,7 @@ class FakeTelegram:
             self.calls.append((method, params))
             self.lock.notify_all()
             if method == 'getMe':
-                return 200, {'ok': True, 'result': {'id': 1, 'is_bot': True, 'username': 'fake_bot',
+                return 200, {'ok': True, 'result': {'id': self.bot_id, 'is_bot': True, 'username': 'fake_bot',
                                                     'has_topics_enabled': self.has_topics}}
             if method in ('sendMessage', 'sendPhoto', 'sendDocument'):
                 self.next_id += 1
@@ -130,8 +131,8 @@ class FakeTelegram:
         self.push({'message': message})
         return message_id
 
-    def press(self, data, *, thread=None, user=42):
-        source = {'message_id': 1, 'chat': {'id': user, 'type': 'private'}}
+    def press(self, data, *, thread=None, user=42, message_id=1):
+        source = {'message_id': message_id, 'chat': {'id': user, 'type': 'private'}}
         if thread:
             source.update(message_thread_id=thread, is_topic_message=True)
         self.push({'callback_query': {'id': 'cb%d' % self.next_update, 'from': {'id': user}, 'message': source, 'data': data}})
